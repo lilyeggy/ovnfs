@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,6 +30,7 @@ import (
 	ovnfuse "github.com/stencil-hq/ovnfs/fuse"
 	"github.com/stencil-hq/ovnfs/manifest"
 	"github.com/stencil-hq/ovnfs/overlay"
+	"github.com/stencil-hq/ovnfs/shmfs"
 	"github.com/stencil-hq/ovnfs/smb"
 	"github.com/stencil-hq/ovnfs/stats"
 	"github.com/stencil-hq/ovnfs/winfsp"
@@ -106,38 +108,42 @@ func (b *byteSize) UnmarshalText(text []byte) error {
 // serveDefaults supplies user, environment and platform defaults to kong.
 func serveDefaults(conf manifest.Daemon) kong.Option {
 	return kong.Vars{
-		"default_proto":       cmp.Or(conf.Proto, defaultProto()),
-		"memory_default":      cmp.Or(os.Getenv("OVNFS_MEMORY"), conf.Memory, defaultMemory.String()),
-		"fsync_default":       cmp.Or(os.Getenv("OVNFS_FSYNC"), conf.Fsync, "false"),
-		"blob_cache_default":  cmp.Or(os.Getenv("OVNFS_BLOB_CACHE"), conf.BlobCache, defaultBlobCache.String()),
-		"atime_default":       cmp.Or(os.Getenv("OVNFS_ATIME"), conf.Atime, "false"),
-		"allow_other_default": cmp.Or(os.Getenv("OVNFS_ALLOW_OTHER"), conf.AllowOther, "false"),
-		"nfs_io_size_default": cmp.Or(os.Getenv("OVNFS_NFS_IO_SIZE"), conf.NFSIOSize, byteSize(defaultNFSIOSize).String()),
-		"nfs_nointr_default":  cmp.Or(os.Getenv("OVNFS_NFS_NOINTR"), conf.NFSNoIntr, "false"),
-		"nfs_xattrs_default":  cmp.Or(os.Getenv("OVNFS_NFS_XATTRS"), conf.NFSXattrs, "false"),
-		"git_remotes_default": cmp.Or(os.Getenv("OVNFS_GIT_REMOTES"), conf.GitRemotes, "true"),
-		"git_hooks_default":   cmp.Or(os.Getenv("OVNFS_GIT_HOOKS"), conf.GitHooks, "false"),
-		"local_default":       cmp.Or(os.Getenv("OVNFS_LOCAL"), conf.Local, "virtual"),
-		"idle_exit_default":   cmp.Or(os.Getenv("OVNFS_IDLE_EXIT"), defaultIdleExit.String()),
-		"stale_purge_default": cmp.Or(os.Getenv("OVNFS_STALE_PURGE"), conf.StalePurge, defaultStalePurge.String()),
+		"default_proto":           cmp.Or(conf.Proto, defaultProto()),
+		"hook_server_default":     cmp.Or(os.Getenv("OVNFS_HOOK_SERVER"), conf.HookServer, "false"),
+		"hook_arena_size_default": cmp.Or(os.Getenv("OVNFS_HOOK_ARENA_SIZE"), "16M"),
+		"memory_default":          cmp.Or(os.Getenv("OVNFS_MEMORY"), conf.Memory, defaultMemory.String()),
+		"fsync_default":           cmp.Or(os.Getenv("OVNFS_FSYNC"), conf.Fsync, "false"),
+		"blob_cache_default":      cmp.Or(os.Getenv("OVNFS_BLOB_CACHE"), conf.BlobCache, defaultBlobCache.String()),
+		"atime_default":           cmp.Or(os.Getenv("OVNFS_ATIME"), conf.Atime, "false"),
+		"allow_other_default":     cmp.Or(os.Getenv("OVNFS_ALLOW_OTHER"), conf.AllowOther, "false"),
+		"nfs_io_size_default":     cmp.Or(os.Getenv("OVNFS_NFS_IO_SIZE"), conf.NFSIOSize, byteSize(defaultNFSIOSize).String()),
+		"nfs_nointr_default":      cmp.Or(os.Getenv("OVNFS_NFS_NOINTR"), conf.NFSNoIntr, "false"),
+		"nfs_xattrs_default":      cmp.Or(os.Getenv("OVNFS_NFS_XATTRS"), conf.NFSXattrs, "false"),
+		"git_remotes_default":     cmp.Or(os.Getenv("OVNFS_GIT_REMOTES"), conf.GitRemotes, "true"),
+		"git_hooks_default":       cmp.Or(os.Getenv("OVNFS_GIT_HOOKS"), conf.GitHooks, "false"),
+		"local_default":           cmp.Or(os.Getenv("OVNFS_LOCAL"), conf.Local, "virtual"),
+		"idle_exit_default":       cmp.Or(os.Getenv("OVNFS_IDLE_EXIT"), defaultIdleExit.String()),
+		"stale_purge_default":     cmp.Or(os.Getenv("OVNFS_STALE_PURGE"), conf.StalePurge, defaultStalePurge.String()),
 	}
 }
 
 // serveCmd configures the foreground daemon.
 type serveCmd struct {
-	Proto      string   `help:"File server protocol: nfs, smb, fuse or winfsp." default:"${default_proto}" enum:"nfs,smb,fuse,winfsp"`
-	Listen     string   `help:"File server address; defaults to a free local port or a Unix socket for NFS on macOS."`
-	Memory     byteSize `help:"Memory budget for small written files; 0 writes every file to disk." default:"${memory_default}"`
-	Fsync      bool     `help:"Spill and sync memory files on handle fsync, and sync files on NFS stable writes and COMMIT. Off, an fsync is no durability barrier." default:"${fsync_default}"`
-	BlobCache  byteSize `help:"Memory budget for small content-addressed blobs; 0 disables." default:"${blob_cache_default}"`
-	Atime      bool     `help:"Allow access time updates on the mount." default:"${atime_default}"`
-	AllowOther bool     `name:"allow-other" help:"Let other users, root included, access the Linux FUSE mount, as a root Docker daemon bind-mounting a checkout must. A daemon not running as root needs user_allow_other in /etc/fuse.conf. Other protocols ignore it." default:"${allow_other_default}"`
-	NFSIOSize  byteSize `name:"nfs-io-size" help:"NFS read/write transfer size (power of two, 4K to 1M)." default:"${nfs_io_size_default}"`
-	NFSNoIntr  bool     `name:"nfs-nointr" help:"Do not interrupt macOS NFS requests on signals. A stalled server can block indefinitely." default:"${nfs_nointr_default}"`
-	NFSXattrs  bool     `name:"nfs-xattrs" help:"Keep the ._ files macOS NFS clients store extended attributes in; by default the daemon stores none and attributes last only in the client's cache." default:"${nfs_xattrs_default}" negatable:""`
-	GitRemotes bool     `help:"Give each source repository a git remote ovnfs/NAME per checkout of it." default:"${git_remotes_default}" negatable:""`
-	GitHooks   bool     `help:"Link each checkout's git hooks to its source repository's, so git runs the hooks a linked worktree would." default:"${git_hooks_default}" negatable:""`
-	Local      string   `name:"local" help:"How local paths are served in new checkouts: virtual (default, read from the folder until written) or frozen (clone or copy at open)." default:"${local_default}" enum:"virtual,frozen"`
+	Proto         string   `help:"File server protocol: nfs, smb, fuse, winfsp or hook (mountless)." default:"${default_proto}" enum:"nfs,smb,fuse,winfsp,hook"`
+	HookServer    bool     `name:"hook-server" negatable:"" default:"${hook_server_default}" help:"Serve the shared-memory hook socket alongside the mount."`
+	HookArenaSize byteSize `name:"hook-arena-size" default:"${hook_arena_size_default}" help:"Per-session shared-memory arena size (1M to 256M)."`
+	Listen        string   `help:"File server address; defaults to a free local port or a Unix socket for NFS on macOS."`
+	Memory        byteSize `help:"Memory budget for small written files; 0 writes every file to disk." default:"${memory_default}"`
+	Fsync         bool     `help:"Spill and sync memory files on handle fsync, and sync files on NFS stable writes and COMMIT. Off, an fsync is no durability barrier." default:"${fsync_default}"`
+	BlobCache     byteSize `help:"Memory budget for small content-addressed blobs; 0 disables." default:"${blob_cache_default}"`
+	Atime         bool     `help:"Allow access time updates on the mount." default:"${atime_default}"`
+	AllowOther    bool     `name:"allow-other" help:"Let other users, root included, access the Linux FUSE mount, as a root Docker daemon bind-mounting a checkout must. A daemon not running as root needs user_allow_other in /etc/fuse.conf. Other protocols ignore it." default:"${allow_other_default}"`
+	NFSIOSize     byteSize `name:"nfs-io-size" help:"NFS read/write transfer size (power of two, 4K to 1M)." default:"${nfs_io_size_default}"`
+	NFSNoIntr     bool     `name:"nfs-nointr" help:"Do not interrupt macOS NFS requests on signals. A stalled server can block indefinitely." default:"${nfs_nointr_default}"`
+	NFSXattrs     bool     `name:"nfs-xattrs" help:"Keep the ._ files macOS NFS clients store extended attributes in; by default the daemon stores none and attributes last only in the client's cache." default:"${nfs_xattrs_default}" negatable:""`
+	GitRemotes    bool     `help:"Give each source repository a git remote ovnfs/NAME per checkout of it." default:"${git_remotes_default}" negatable:""`
+	GitHooks      bool     `help:"Link each checkout's git hooks to its source repository's, so git runs the hooks a linked worktree would." default:"${git_hooks_default}" negatable:""`
+	Local         string   `name:"local" help:"How local paths are served in new checkouts: virtual (default, read from the folder until written) or frozen (clone or copy at open)." default:"${local_default}" enum:"virtual,frozen"`
 
 	IdleExit   time.Duration `name:"idle-exit" help:"Unmount and exit after this long with no checkouts and no admin connection; the next client starts another daemon. 0 never exits." default:"${idle_exit_default}"`
 	StalePurge seconds       `name:"stale-purge" help:"Remove a checkout this long after an apply or land left its folder holding all it has, unless its source files or git HEAD change first; build output does not count. 12h, 7d; 0 never removes one." default:"${stale_purge_default}"`
@@ -190,12 +196,26 @@ func (h *eventHub) events(ctx context.Context) <-chan admin.Event {
 	return ch
 }
 
+// Validate rejects invalid arena sizes even when the hook server is disabled.
+func (cmd *serveCmd) Validate() error {
+	if cmd.HookArenaSize < 1<<20 || cmd.HookArenaSize > 256<<20 {
+		return errors.New("hook arena size must be between 1M and 256M")
+	}
+	return nil
+}
+
 // Run opens the persistent export, attaches its native client, and handles shutdown.
 func (cmd *serveCmd) Run(c *cli) (err error) {
 	proto := cmd.Proto
 	if proto == "" {
 		proto = defaultProto()
 	}
+	enableHook := cmd.HookServer || proto == "hook"
+	if enableHook && !hookSupported() {
+		return errors.New("the SHM hook is supported on macOS and Linux only")
+	}
+	// Direct Go callers do not receive Kong's defaults.
+	arenaSize := cmp.Or(cmd.HookArenaSize, byteSize(16<<20))
 	if cmd.NFSIOSize > 1<<20 {
 		return fmt.Errorf("NFS I/O size must not exceed 1 MiB")
 	}
@@ -233,7 +253,7 @@ func (cmd *serveCmd) Run(c *cli) (err error) {
 	defer adminListener.Close()
 	adminServer := admin.NewServer()
 	adminServer.Logf = log.Printf
-	served := make(chan error, 2)
+	served := make(chan error, 3)
 	go func() {
 		served <- fmt.Errorf("admin serve: %w", adminServer.Serve(adminListener))
 	}()
@@ -245,6 +265,7 @@ func (cmd *serveCmd) Run(c *cli) (err error) {
 	// The system client's connections, from listenAndMount on; nil for in-process mounts.
 	var files atomic.Pointer[fileListener]
 	var smbServer atomic.Pointer[smb.Server]
+	var shmServer atomic.Pointer[shmfs.Server]
 	var fuseServer atomic.Pointer[ovnfuse.Server] // the in-process FUSE mount; nil otherwise
 	var checkoutShares *shares
 	userHome, _ := os.UserHomeDir()
@@ -262,6 +283,8 @@ func (cmd *serveCmd) Run(c *cli) (err error) {
 	defer rec.Close() // after the registry's, whose final work it records
 	reg, err := checkout.Open(checkout.Config{State: state, Mount: mount, UserHome: userHome, Node: node, Emit: hub.emit, Fetch: lk.fetch, Search: lk.search,
 		Memory: mem, BlobCache: int64(cmd.BlobCache), GitRemotes: cmd.GitRemotes, GitHooks: cmd.GitHooks, FrozenLocal: cmd.Local == "frozen", StalePurge: cmd.StalePurge.duration(), Logf: log.Printf, Stats: rec,
+		// Listen installs the named SHM write barrier. Registry.Quiesce composes
+		// it with this SMB gate; SHM workers must be able to exclude their own.
 		Quiesce: func(ctx context.Context) (func(), error) {
 			if s := smbServer.Load(); s != nil {
 				return s.Quiesce(ctx)
@@ -269,6 +292,9 @@ func (cmd *serveCmd) Run(c *cli) (err error) {
 			return func() {}, nil
 		},
 		Retire: func(name string, slot uint16) {
+			if s := shmServer.Load(); s != nil {
+				s.Retire(name, slot)
+			}
 			lk.detach(name)
 			if checkoutShares != nil {
 				checkoutShares.Close(name)
@@ -278,6 +304,9 @@ func (cmd *serveCmd) Run(c *cli) (err error) {
 			}
 		},
 		Invalidate: func(name string, paths, trees []string) {
+			if s := shmServer.Load(); s != nil {
+				s.Invalidate(name, paths, trees)
+			}
 			if x := exported.Load(); x != nil {
 				x.Invalidate(name, paths, trees)
 			}
@@ -289,6 +318,9 @@ func (cmd *serveCmd) Run(c *cli) (err error) {
 			}
 		},
 		Changed: func(name string, added bool) {
+			if s := shmServer.Load(); s != nil {
+				s.Changed(name, added)
+			}
 			if s := smbServer.Load(); s != nil {
 				if added {
 					s.Changed(name, smb.NotifyAdded)
@@ -323,7 +355,21 @@ func (cmd *serveCmd) Run(c *cli) (err error) {
 	defer checkoutShares.CloseAll()
 	port := 0
 	release := func(force bool) error { return unmount(mount, force) }
-	if proto == "fuse" || proto == "winfsp" {
+	if proto == "hook" {
+		if mounted(mount) {
+			return fmt.Errorf("mountless hook prefix %s is already mounted; stop that mount first or select an empty --mount directory", mount)
+		}
+		if err := os.MkdirAll(mount, 0755); err != nil {
+			return err
+		}
+		if err := prepareEmptyAnchor(mount, 0); err != nil {
+			return fmt.Errorf("mountless hook prefix: %w", err)
+		}
+		if err := reg.SetListen(proto, 0); err != nil {
+			return err
+		}
+		release = func(bool) error { return nil } // never unmount a virtual prefix
+	} else if proto == "fuse" || proto == "winfsp" {
 		srv, mountErr := mountInProcess(proto, e, mount, ovnfuse.Options{Atime: cmd.Atime, AllowOther: cmd.AllowOther})
 		if mountErr != nil {
 			return mountErr
@@ -345,7 +391,45 @@ func (cmd *serveCmd) Run(c *cli) (err error) {
 		files.Store(l)
 		defer l.Close() // removes the NFS socket, once: a keep-mount cut already has
 	}
-	log.Printf("mounted at %s", mount)
+	if proto != "hook" {
+		log.Printf("mounted at %s", mount)
+	}
+	hookSock := ""
+	if enableHook {
+		if err := prepareHookEmptyDir(state); err != nil {
+			_ = release(true)
+			return fmt.Errorf("hook working directory: %w", err)
+		}
+		opts := shmfs.Options{Mount: mount, StateDir: state, KeepXattrs: !settings.DropAppleDouble, ArenaSize: int64(arenaSize), Stats: rec, Logf: log.Printf}
+		if proto == "nfs" {
+			// Invoked by the SHM refresh worker outside mutation and registry locks.
+			opts.RefreshMount = func(co string, paths []string) {
+				if l := files.Load(); l != nil {
+					l.serving(func() { refreshPaths(mount, co, paths, nil, rt.Lstat) })
+				}
+			}
+		}
+		if fs := fuseServer.Load(); fs != nil {
+			opts.RefreshMount = func(co string, paths []string) { fs.Invalidate(co, paths, nil) }
+		}
+		hookSock = hookSocket(state)
+		srv, err := shmfs.Listen(hookSock, e, reg, opts)
+		if err != nil {
+			_ = release(true)
+			return fmt.Errorf("hook listen: %w", err)
+		}
+		shmServer.Store(srv)
+		defer func() {
+			shmServer.Store(nil)
+			_ = srv.Close()
+		}()
+		go func() {
+			if err := srv.Serve(); err != nil && !errors.Is(err, net.ErrClosed) {
+				served <- fmt.Errorf("hook serve: %w", err)
+			}
+		}()
+		log.Printf("serving hook at %s (mount prefix %s)", hookSock, mount)
+	}
 	if cmd.Guard && proto == "nfs" && runtime.GOOS == "darwin" {
 		startGuardian(state, mount)
 	}
@@ -360,8 +444,12 @@ func (cmd *serveCmd) Run(c *cli) (err error) {
 	defer linkListener.Close()
 	go lk.listen(linkListener)
 	stops := make(chan stopRequest)
-	welcome := admin.Welcome{Version: protocolVersion, Ops: api.Ops, Features: api.Features, Proto: proto, Port: port, Mount: mount, State: state}
-	handler := &opsHandler{reg: reg, shares: checkoutShares, links: lk, stats: rec, welcome: welcome, started: time.Now(), stop: func(ctx context.Context, a api.StopArgs) error {
+	features := api.Features
+	if hookSock != "" {
+		features = append(slices.Clip(features), api.FeatureHookSHM)
+	}
+	welcome := admin.Welcome{Version: protocolVersion, Ops: api.Ops, Features: features, Proto: proto, Port: port, Mount: mount, State: state, HookSocket: hookSock}
+	handler := &opsHandler{reg: reg, shm: shmServer.Load(), shares: checkoutShares, links: lk, stats: rec, welcome: welcome, started: time.Now(), stop: func(ctx context.Context, a api.StopArgs) error {
 		done := make(chan error, 1)
 		select {
 		case stops <- stopRequest{keepMount: a.KeepMount, ctx: ctx, done: done}:
@@ -392,7 +480,7 @@ func (cmd *serveCmd) Run(c *cli) (err error) {
 		case <-idle:
 			// Holding hellos keeps a client from opening a checkout while
 			// the mount goes; a busy mount keeps the daemon serving.
-			if len(reg.Names()) > 0 || !adminServer.Hold(cmd.IdleExit) {
+			if len(reg.Names()) > 0 || handler.shm != nil && handler.shm.Sessions() > 0 || !adminServer.Hold(cmd.IdleExit) {
 				continue
 			}
 			flushRelease, idleErr := reg.Quiesce(context.Background())

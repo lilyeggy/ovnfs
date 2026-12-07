@@ -4,6 +4,8 @@ package overlay
 
 import "os"
 
+const noFollowFlag = 0
+
 // encodeSys keeps no native record where the platform reports none.
 func encodeSys(os.FileInfo) ([]byte, error) { return nil, nil }
 

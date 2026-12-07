@@ -943,6 +943,9 @@ func (f *FS) Flush() error {
 	if err := f.drainLocked(); err != nil {
 		return upperError(err)
 	}
+	if err := f.pruneMappedPins(); err != nil {
+		return upperError(err)
+	}
 	return f.settleDirs(f.upper)
 }
 

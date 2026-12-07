@@ -91,7 +91,8 @@ func embeddable(l *overlay.Layer) bool {
 // is the checkout's checkoutMeta.Dir.
 type diskIntent struct {
 	Op, Checkout, Layer, Snapshot string
-	Dir                           string `json:",omitempty"`
+	Dir                           string   `json:",omitempty"`
+	Mapped                        []string `json:",omitempty"` // upper names with staged snapshot copies
 }
 
 // dir names the directories below uppers and git of the intent's checkout.
@@ -383,11 +384,15 @@ func recoverIntents(state string, d *diskState) error {
 			frozen := intent.Layer != "" && exists(layerDir)
 			// Git state is in the snapshot record itself, or in a directory copy by older builds.
 			saved := hi >= 0 && (!d.Checkouts[hi].Git || (si >= 0 && d.Snapshots[si].Git != "") || exists(filepath.Join(state, "snapshots", intent.Snapshot, "git")))
-			if hi >= 0 && si >= 0 && saved && (frozen || intent.Layer == "") {
+			aborting := len(intent.Mapped) != 0 && exists(mappedRollbackMarker(layerDir))
+			if hi >= 0 && si >= 0 && saved && !aborting && (frozen || intent.Layer == "") {
 				h := &d.Checkouts[hi]
 				h.Head = copyString(&d.Snapshots[si].ID)
 				h.Stack = append([]string(nil), d.Snapshots[si].Stack...)
 				if frozen {
+					if err := overlay.InstallMappedFiles(layerDir, upper, intent.Mapped); err != nil {
+						return err
+					}
 					if err := os.RemoveAll(filepath.Join(layerDir, ".wh..wh.work")); err != nil {
 						return err
 					}
@@ -414,6 +419,9 @@ func recoverIntents(state string, d *diskState) error {
 				}
 			} else {
 				if frozen && hi >= 0 {
+					if err := overlay.RestoreMappedFiles(layerDir, upper, intent.Mapped); err != nil {
+						return err
+					}
 					if d.Checkouts[hi].JJ != "" {
 						if err := moveWorkspace(upper, layerDir); err != nil {
 							return err
@@ -444,6 +452,12 @@ func recoverIntents(state string, d *diskState) error {
 	}
 	d.Intents = nil
 	return writeState(state, *d)
+}
+
+// mappedRollbackMarker travels back with the old upper and disappears when
+// the restored overlay re-creates its work directory.
+func mappedRollbackMarker(layerDir string) string {
+	return filepath.Join(layerDir, ".wh..wh.work", "rollback-mmap")
 }
 
 // baseUsed reports whether any checkout or snapshot still sits on a base.

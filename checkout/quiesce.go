@@ -2,6 +2,7 @@ package checkout
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,34 +24,22 @@ const quiesceLimit = 5 * time.Second
 // runtime's network poller, several microseconds on a request). A nil
 // Config.Quiesce is safe only for exports that never grant write caching.
 func (r *Registry) Quiesce(ctx context.Context) (func(), error) {
+	return r.QuiesceExcluding(ctx, "")
+}
+
+// QuiesceExcluding drains client caches and every write barrier but owner's
+// before that owner admits work into its own queue.
+func (r *Registry) QuiesceExcluding(ctx context.Context, owner string) (func(), error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
-	barrier := r.writeBarrier.Load()
-	if r.config.Quiesce == nil && barrier == nil {
+	barriers := r.writeBarriers.Load()
+	if r.config.Quiesce == nil && barriers == nil {
 		return func() {}, nil
 	}
 	wait := newBounded(ctx, quiesceLimit)
 	defer wait.cancel()
-	var release func()
-	var err error
-	if r.config.Quiesce != nil {
-		release, err = r.config.Quiesce(wait)
-		if err == nil && release == nil {
-			return nil, failure("io", "write-cache quiesce returned no release")
-		}
-	}
-	if err == nil && barrier != nil {
-		var resume func()
-		resume, err = (*barrier)(wait)
-		if resume != nil {
-			if prior := release; prior != nil {
-				release = func() { resume(); prior() }
-			} else {
-				release = resume
-			}
-		}
-	}
+	release, err := acquireBarriers(wait, r.config.Quiesce, barriers, owner)
 	if err == nil {
 		err = wait.expired()
 	}
@@ -61,15 +50,97 @@ func (r *Registry) Quiesce(ctx context.Context) (func(), error) {
 		return nil, coded(err)
 	}
 	if release == nil {
-		return nil, failure("io", "write-cache quiesce returned no release")
+		return func() {}, nil
 	}
 	return release, nil
+}
+
+type writeBarrier func(context.Context) (func(), error)
+
+type writeBarrierEntry struct {
+	owner string
+	fn    *writeBarrier
+}
+
+// acquireBarriers accumulates releases in reverse acquisition order. A failed
+// gate can itself return a partial hold, which is unwound before earlier gates.
+func acquireBarriers(ctx context.Context, first writeBarrier, barriers *[]writeBarrierEntry, exclude string) (func(), error) {
+	var release func()
+	acquire := func(fn writeBarrier) error {
+		resume, err := fn(ctx)
+		if resume != nil {
+			if prior := release; prior != nil {
+				release = func() { resume(); prior() }
+			} else {
+				release = resume
+			}
+		} else if err == nil {
+			return failure("io", "write-cache quiesce returned no release")
+		}
+		return err
+	}
+	if first != nil {
+		if err := acquire(first); err != nil {
+			return release, err
+		}
+	}
+	if barriers != nil {
+		for _, b := range *barriers {
+			if exclude != "" && b.owner == exclude {
+				continue
+			}
+			if err := acquire(*b.fn); err != nil {
+				return release, err
+			}
+		}
+	}
+	return release, nil
+}
+
+// AddWriteBarrier replaces owner's write-cache gate. Its cancellation removes
+// only this registration, never a later server using the same owner.
+func (r *Registry) AddWriteBarrier(owner string, fn func(context.Context) (func(), error)) (cancel func()) {
+	gate := writeBarrier(fn)
+	update := func(remove bool) {
+		for {
+			old := r.writeBarriers.Load()
+			var entries []writeBarrierEntry
+			if old != nil {
+				entries = *old
+			}
+			i := slices.IndexFunc(entries, func(b writeBarrierEntry) bool { return b.owner == owner })
+			if remove && (i < 0 || entries[i].fn != &gate) {
+				return
+			}
+			next := slices.Clone(entries)
+			switch {
+			case remove || fn == nil:
+				if i < 0 {
+					return
+				}
+				next = slices.Delete(next, i, i+1)
+			case i >= 0:
+				next[i].fn = &gate
+			default:
+				next = append(next, writeBarrierEntry{owner: owner, fn: &gate})
+			}
+			var ptr *[]writeBarrierEntry
+			if len(next) != 0 {
+				ptr = &next
+			}
+			if r.writeBarriers.CompareAndSwap(old, ptr) {
+				return
+			}
+		}
+	}
+	update(false)
+	return func() { update(true) }
 }
 
 // SetWriteBarrier registers the file server's daemon-side write cache with
 // direct checkout operations and filesystem calls made by other frontends.
 func (r *Registry) SetWriteBarrier(fn func(context.Context) (func(), error)) {
-	r.writeBarrier.Store(&fn)
+	r.AddWriteBarrier("nfs", fn)
 }
 
 // bounded is context.WithTimeout(parent, limit) whose timer, and the

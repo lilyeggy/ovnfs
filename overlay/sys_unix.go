@@ -9,6 +9,8 @@ import (
 	"syscall"
 )
 
+const noFollowFlag = syscall.O_NOFOLLOW
+
 // encodeSys serializes the native stat record of host metadata for a stored
 // layer's manifest; nil when info carries none.
 func encodeSys(info os.FileInfo) ([]byte, error) {

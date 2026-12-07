@@ -13,6 +13,10 @@ One daemon serves every checkout as a folder of a single mount: NFSv3 on
 macOS, FUSE on Linux, SMB or WinFsp on Windows. No root, and no kernel
 extension beyond WinFsp where you install it.
 
+On macOS and Linux, an [experimental user-mode frontend](docs/platforms.md#user-mode-hook)
+can serve selected processes through shared memory instead. It is opt-in; enabling
+it alongside a mount does not switch other processes away from the mount.
+
 ## Install
 
 Linux and macOS:

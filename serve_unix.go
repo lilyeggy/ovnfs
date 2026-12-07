@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 
@@ -15,6 +16,9 @@ import (
 	"github.com/stencil-hq/ovnfs/nfs"
 	"github.com/stencil-hq/ovnfs/stats"
 )
+
+// hookSupported reports whether both the SHM server and loader exist here.
+func hookSupported() bool { return runtime.GOOS == "linux" || runtime.GOOS == "darwin" }
 
 // serveNFS serves NFSv3 and NFSv4 on the persistent export. NFSv4 clients
 // get read delegations, recalled whenever the export reports a change made

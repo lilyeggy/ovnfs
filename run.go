@@ -23,6 +23,9 @@ import (
 type runOptions struct {
 	new       api.NewArgs
 	keep      bool
+	hook      *bool
+	hookLib   string
+	inputDir  string // original relative spelling, for mountless logical cwd
 	on        string
 	remoteBin string
 	command   []string
@@ -35,6 +38,8 @@ type runFlags struct {
 	Take      []string `name:"take" sep:"none" help:"SRC:PATH override of the starting tree (repeatable)"`
 	Rules     []string `name:"rule" sep:"none" help:"extra rule line (repeatable)"`
 	Keep      bool     `name:"keep" help:"keep the checkout after the command exits"`
+	Hook      *bool    `name:"hook" negatable:"" help:"Run through the user-mode hook instead of the kernel mount."`
+	HookLib   string   `name:"hook-lib" help:"Path to the hook library (overrides OVNFS_HOOK_LIB)."`
 	On        string   `name:"on" help:"run on this ssh destination, keeping both checkouts"`
 	RemoteBin string   `name:"remote-bin" help:"path of ovnfs on the remote machine"`
 }
@@ -64,6 +69,9 @@ func (r *runCmd) AfterApply(ctx *kong.Context) error {
 	if _, err = parser.Parse(args[:separator]); err != nil {
 		return err
 	}
+	if prefix.Hook != nil && *prefix.Hook && prefix.On != "" {
+		return errors.New("run: --hook cannot be combined with --on")
+	}
 	dir := prefix.Dir
 	if dir == "" {
 		dir = "."
@@ -74,7 +82,7 @@ func (r *runCmd) AfterApply(ctx *kong.Context) error {
 	}
 	r.options = runOptions{
 		new:  api.NewArgs{Dir: dir, Name: prefix.Name, Rev: prefix.Rev, Take: prefix.Take, Rules: prefix.Rules},
-		keep: prefix.Keep, on: prefix.On, remoteBin: prefix.RemoteBin,
+		keep: prefix.Keep, hook: prefix.Hook, hookLib: prefix.HookLib, inputDir: prefix.Dir, on: prefix.On, remoteBin: prefix.RemoteBin,
 		command: args[separator+1:],
 	}
 	return nil
@@ -88,9 +96,34 @@ func (run *runCmd) Run(c *cli) error {
 	signals := make(chan os.Signal, 2)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(signals)
-	cwd, err := os.Getwd()
+	client, err := c.client()
 	if err != nil {
 		return err
+	}
+	w := client.Welcome()
+	hooked, err := selectRunHook(o.hook, w.Proto)
+	if err != nil {
+		return err
+	}
+	if hooked && o.on != "" {
+		return errors.New("run: --hook cannot be combined with --on")
+	}
+	if !hooked && w.Proto == "hook" {
+		return errors.New("run: daemon is running mountless (--proto hook); omit --no-hook or restart with a mounted proto")
+	}
+	var lib string
+	if hooked {
+		lib, err = resolveHook(w, o.hookLib)
+		if err != nil {
+			return fmt.Errorf("run: %w", err)
+		}
+	}
+	cwd, err := hookWorkingDirectory(w.Mount)
+	if err != nil {
+		return err
+	}
+	if hooked && !filepath.IsAbs(o.inputDir) {
+		o.new.Dir = filepath.Join(cwd, o.inputDir)
 	}
 	if o.new.Session, err = c.session("new.session"); err != nil {
 		return err
@@ -113,9 +146,20 @@ func (run *runCmd) Run(c *cli) error {
 			fmt.Fprintf(stderr, "%s %v\n", paint(stderr, styleYellow, "run: removing "+r.Checkout.Name+":"), err)
 		}
 	}()
+	if hooked {
+		dir, err := hookRunDirectory(w.Mount, o.new, r.Checkout, cwd)
+		if err != nil {
+			return err
+		}
+		cmd, err := prepareHookedCommand(hookLaunchSpec{Welcome: w, Lib: lib, Dir: dir, Args: o.command, Checkout: r.Checkout.Name})
+		if err != nil {
+			return err
+		}
+		return runChild(cmd, signals)
+	}
 	cmd := exec.Command(o.command[0], o.command[1:]...)
 	cmd.Dir = runWorkingDir(o.new, r.Checkout, cwd)
-	cmd.Env = append(os.Environ(), "OVNFS_CHECKOUT="+r.Checkout.Name)
+	cmd.Env = append(unhookedEnv(), "OVNFS_CHECKOUT="+r.Checkout.Name)
 	return runChild(cmd, signals)
 }
 
@@ -153,6 +197,33 @@ func runRemote(c *cli, o runOptions, cwd string, signals <-chan os.Signal) error
 	remoteDir := path.Join(r.RemotePath, filepath.ToSlash(runRelativeDir(root, cwd)))
 	cmd := sshCommand(o.on, runRemoteCommand(remoteDir, o.command))
 	return runChild(cmd, signals)
+}
+
+// hookRunDirectory preserves nested checkout revisions without statting the mount.
+func hookRunDirectory(mount string, a api.NewArgs, opened api.Checkout, cwd string) (string, error) {
+	current, virtual, err := resolveHookPath(mount, cwd)
+	if err != nil {
+		return "", err
+	}
+	if a.Rev != "" {
+		input, inMount, err := resolveHookPath(mount, a.Dir)
+		if err != nil {
+			return "", err
+		}
+		if inMount {
+			rel, _ := filepath.Rel(mount, input)
+			name, _, _ := strings.Cut(rel, string(filepath.Separator))
+			from, err := filepath.Rel(filepath.Join(mount, name), current)
+			if err == nil && filepath.IsLocal(from) {
+				return filepath.Join(opened.Path, from), nil
+			}
+			return opened.Path, nil
+		}
+	}
+	if virtual {
+		return opened.Path, nil
+	}
+	return filepath.Join(opened.Path, runRelativeDir(opened.Source, current)), nil
 }
 
 // runWorkingDir uses the input checkout's root for a nested revision, even

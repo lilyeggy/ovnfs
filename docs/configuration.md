@@ -281,7 +281,9 @@ env:
 | `env.setup` | list of strings | commands that prepare that environment |
 | `state` | path | `~/.o2/ovnfs.yml` only: where the daemon keeps its state |
 | `mount` | path | `~/.o2/ovnfs.yml` only: where checkouts appear |
-| `proto` | string | user file only: default file server protocol (`nfs`, `smb`, `fuse`, or `winfsp`) |
+| `proto` | string | user file only: default file server protocol (`nfs`, `smb`, `fuse`, `winfsp`, or mountless `hook` on macOS/Linux) |
+| `hook_server` | boolean | user file only: serve the optional shared-memory frontend alongside the mount; default `false`, overridden by `OVNFS_HOOK_SERVER` or `serve --hook-server` |
+| `hook` | boolean | user file only: use the hook for local `run` commands; overridden by `OVNFS_HOOK` or `run --hook`/`--no-hook`; defaults on only for a mountless daemon |
 | `memory` | size | user file only: memory budget for written files (default 64M) |
 | `fsync` | boolean | user file only: spill and sync files on fsync, NFS stable writes and COMMIT |
 | `blob_cache` | size | user file only: memory budget for content-addressed blobs (default 16M) |

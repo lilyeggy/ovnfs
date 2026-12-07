@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path"
 	"sync"
 	"syscall"
 
@@ -15,18 +16,20 @@ import (
 
 // routerFile serializes file calls and redirects stale descriptors into the current upper.
 type routerFile struct {
-	mu     sync.RWMutex
-	router *Router
-	co     string
-	path   string
-	name   string
-	flags  int
-	perm   os.FileMode
-	gen    uint64
-	offset int64
-	file   billy.File
-	closed bool
-	life   *routerLife
+	mu        sync.RWMutex
+	router    *Router
+	co        string
+	path      string
+	name      string
+	flags     int
+	perm      os.FileMode
+	gen       uint64
+	names     uint64 // namespace epoch when the current rel was found
+	movedName string // canonical observer path after a rename; Name remains the open-time path
+	offset    int64
+	file      billy.File
+	closed    bool
+	life      *routerLife
 	// identity is the entry's, read at open, which finds it again after a
 	// freeze closed file (see relocate).
 	identity ident.ID
@@ -84,12 +87,13 @@ func (f *routerFile) current(op string, s *checkout.Session) error {
 	if s.Gen == f.gen {
 		return nil
 	}
+	names := s.FS.Names()
 	p, ok := f.relocate(s.FS)
 	if !ok {
 		s.Done()
 		return &os.PathError{Op: op, Path: f.Name(), Err: os.ErrClosed}
 	}
-	f.path = p
+	f.notePath(p, names)
 	// Creation and truncation are one-time open effects, never replayed at a freeze.
 	flags := f.flags &^ (os.O_CREATE | os.O_EXCL | os.O_TRUNC)
 	next, err := s.FS.OpenFile(f.path, flags, f.perm)
@@ -127,6 +131,49 @@ func (f *routerFile) relocate(fs *overlay.FS) (string, bool) {
 		return f.path, true
 	}
 	return fs.Locate(f.identity)
+}
+
+// inspect runs fn on the open file and its current name while pinning its generation.
+func (f *routerFile) inspect(fn func(s *checkout.Session, rel string, file billy.File) error) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var s checkout.Session
+	if err := f.current("inspect", &s); err != nil {
+		return err
+	}
+	defer s.Done()
+	return fn(&s, f.path, f.file)
+}
+
+func (f *routerFile) notePath(rel string, names uint64) {
+	if rel != f.path {
+		f.path = rel
+		f.movedName = path.Join(f.co, rel)
+	}
+	f.names = names
+}
+
+// changed notifies observers of a write under the caller's checkout pin.
+func (f *routerFile) changed(s *checkout.Session) {
+	r := f.router
+	if r.mutations.list.Load() == nil && !r.writeRecalls.active() {
+		return
+	}
+	slot, _ := s.Slot()
+	if names := s.FS.Names(); names != f.names {
+		if rel, ok := f.relocate(s.FS); ok {
+			f.notePath(rel, names)
+		}
+	}
+	at := f.name
+	if f.movedName != "" {
+		at = f.movedName
+	}
+	r.notifyMutate(slot, at, MutateData)
+	if r.writeRecalls.active() && f.identity != 0 {
+		id := fileID(slot, f.identity)
+		r.writeRecalls.notify(Recall{First: id, Last: id, Path: at})
+	}
 }
 
 // Name returns the file's canonical export-relative path.
@@ -176,6 +223,9 @@ func (f *routerFile) Write(p []byte) (int, error) {
 	defer s.Done()
 	s.Touch()
 	n, err := f.file.Write(p)
+	if n > 0 || err == nil {
+		f.changed(&s)
+	}
 	if f.flags&os.O_APPEND == 0 {
 		f.offset += int64(n)
 		return n, err
@@ -200,12 +250,19 @@ func (f *routerFile) WriteAt(p []byte, off int64) (int, error) {
 	defer s.Done()
 	s.Touch()
 	if writer, ok := f.file.(io.WriterAt); ok {
-		return writer.WriteAt(p, off)
+		n, err := writer.WriteAt(p, off)
+		if n > 0 || err == nil {
+			f.changed(&s)
+		}
+		return n, err
 	}
 	if _, err := f.file.Seek(off, io.SeekStart); err != nil {
 		return 0, err
 	}
 	n, err := f.file.Write(p)
+	if n > 0 || err == nil {
+		f.changed(&s)
+	}
 	_, restoreErr := f.file.Seek(f.offset, io.SeekStart)
 	if err == nil {
 		err = restoreErr
@@ -254,7 +311,11 @@ func (f *routerFile) Truncate(size int64) error {
 	}
 	defer s.Done()
 	s.Touch()
-	return f.file.Truncate(size)
+	if err := f.file.Truncate(size); err != nil {
+		return err
+	}
+	f.changed(&s)
+	return nil
 }
 
 // Lock passes advisory locking through to the current descriptor.

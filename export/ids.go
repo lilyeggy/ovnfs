@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"path"
 	"strings"
 	"syscall"
 
@@ -121,38 +122,49 @@ func (r *Router) locate(fid uint64) (p string, life uint32, ok bool) { return r.
 // client names the entries it looked up next, and resolving one afresh
 // ([overlay.FS.Locate]) costs several syscalls where the lookup cost one.
 func (r *Router) lookup(name string) (os.FileInfo, uint64, error) {
+	info, id, _, _, err := r.lookupInfo(name, false)
+	return info, id, err
+}
+
+// lookupInfo returns attributes and identity from the same pinned checkout.
+func (r *Router) lookupInfo(name string, follow bool) (os.FileInfo, uint64, uint16, uint32, error) {
 	at := overlay.Clean(name)
 	co, p, _ := strings.Cut(at, "/")
 	if co == "" || marker(co, p) {
 		info, err := r.Lstat(name)
-		if err != nil {
-			return nil, 0, err
-		}
-		return info, r.idOf(name, info), nil
+		return info, r.idOf(name, info), 0, 0, err
 	}
 	var s checkout.Session
 	if err := r.enter(co, "stat", name, &s); err != nil {
-		return nil, 0, err
+		return nil, 0, 0, 0, err
 	}
 	defer s.Done()
-	// Read before the lookup, as in find: a change from here on
-	// invalidates the resolution cached.
-	names, invalid := s.FS.Names(), r.paths.invalid.Load()
-	info, err := s.FS.Lstat(p)
+	slot, life := s.Slot()
+	// A followed symlink is not a reverse path to its target identity.
+	var info os.FileInfo
+	var err error
+	var names, invalid uint64
+	if follow {
+		info, err = s.FS.Stat(p)
+	} else {
+		names, invalid = s.FS.Names(), r.paths.invalid.Load()
+		info, err = s.FS.Lstat(p)
+	}
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, slot, life, err
 	}
 	if p == "" {
 		info = checkoutRootInfo{FileInfo: info, name: co}
 	}
-	slot, life, ok := r.reg.Slot(co)
 	id, known := ident.Of(info)
-	if !ok || !known {
-		return info, 0, nil
+	if !known {
+		return info, 0, slot, life, nil
 	}
 	fid := fileID(slot, id)
-	r.paths.put(fid, at, s.FS, life, names, invalid)
-	return info, fid, nil
+	if !follow {
+		r.paths.put(fid, at, s.FS, life, names, invalid)
+	}
+	return info, fid, slot, life, nil
 }
 
 // relocate is [Router.locate] for a caller that found the path locate
@@ -176,7 +188,7 @@ func (r *Router) find(fid uint64, cached bool) (p string, life uint32, ok bool) 
 		return "", 0, false
 	}
 	var s checkout.Session
-	name, life, err := r.reg.EnterSlot(slot, &s)
+	name, life, err := r.reg.EnterSlotExcluding(r.barrierOwner, slot, &s)
 	if err != nil {
 		return "", 0, false
 	}
@@ -209,7 +221,7 @@ func (r *Router) vanished(fid uint64) (p string, info os.FileInfo, life uint32, 
 		return "", nil, 0, false
 	}
 	var s checkout.Session
-	name, life, err := r.reg.EnterSlot(slot, &s)
+	name, life, err := r.reg.EnterSlotExcluding(r.barrierOwner, slot, &s)
 	if err != nil {
 		return "", nil, 0, false
 	}
@@ -233,7 +245,7 @@ func (r *Router) truncateVanished(fid uint64, wantLife uint32) (string, os.FileI
 		return "", nil, syscall.ESTALE
 	}
 	var s checkout.Session
-	name, life, err := r.reg.EnterSlot(slot, &s)
+	name, life, err := r.reg.EnterSlotExcluding(r.barrierOwner, slot, &s)
 	if err != nil || life != wantLife {
 		if err == nil {
 			s.Done()
@@ -246,6 +258,7 @@ func (r *Router) truncateVanished(fid uint64, wantLife uint32) (string, os.FileI
 		return "", nil, err
 	}
 	s.Touch()
+	r.notifyMutate(slot, path.Join(name, rel), MutateData)
 	if rel == "" {
 		return name, info, nil
 	}

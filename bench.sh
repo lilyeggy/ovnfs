@@ -12,7 +12,7 @@
 # env: BENCH_DIR (default: ovnfs-bench beside REPO, on its volume so clones
 #      stay clones), BUILD (default "cargo build"),
 #      OVNFS (default: bin/ovnfs next to this script),
-#      PROTOS (default "nfs smb" on macOS, "fuse nfs smb" on Linux)
+#      PROTOS (default "nfs smb hook" on macOS, "fuse nfs smb hook" on Linux)
 #
 # Run BUILD without cross-tree caches (cango, sccache): they would hide the
 # filesystem's effect. Linux mounts NFS and SMB only as root, so a non-root
@@ -33,10 +33,10 @@ BENCH_DIR=${BENCH_DIR:-$(dirname "$REPO")/ovnfs-bench}
 BUILD=${BUILD:-cargo build}
 OVNFS=${OVNFS:-$here/bin/ovnfs}
 if [[ $(uname -s) == Darwin ]]; then
-	PROTOS=${PROTOS:-nfs smb}
+	PROTOS=${PROTOS:-nfs smb hook}
 	clone_cmd=(cp -c -R)
 else
-	PROTOS=${PROTOS:-fuse nfs smb}
+	PROTOS=${PROTOS:-fuse nfs smb hook}
 	clone_cmd=(cp -a --reflink=auto)
 fi
 
@@ -113,25 +113,35 @@ for proto in $PROTOS; do
 	t0=$(now)
 	PATH=$shim:$PATH "$OVNFS" serve --proto "$proto" --state "$ov/state" --mount "$ov/tree" >"$proto_log" 2>&1 &
 	server=$!
+	ready=
 	for _ in $(seq 100); do
-		grep -q 'mounted at' "$proto_log" && break
+		if "$OVNFS" --state "$ov/state" status >/dev/null 2>&1; then ready=1; break; fi
 		kill -0 "$server" 2>/dev/null || { cat "$proto_log" >&2; exit 1; }
 		sleep 0.1
 	done
+	[[ -n $ready ]] || { cat "$proto_log" >&2; exit 1; }
+	build_row() {
+		local label=$1 co=$2 command=$3
+		if [[ $proto == hook ]]; then
+			measure "$label" "$base" '"$OVNFS" --state "$ov/state" hook --checkout "$co" -- sh -c "$command"'
+		else
+			measure "$label" "$ov/tree/$co" "$command"
+		fi
+	}
 	note "overlay-$proto: start + mount" "$(perl -e "printf '%.2fs', $(now) - $t0")"
 	ctl() { "$OVNFS" --state "$ov/state" ctl "$@"; }
 	create_json=$(python3 -c 'import json,sys; print(json.dumps({"name":"warm","dir":sys.argv[1]}))' "$base")
 	measure "overlay-$proto: create" "$base" 'ctl new "$create_json"'
-	measure "overlay-$proto: first build (lower target warm)" "$ov/tree/warm" "$BUILD"
-	measure "overlay-$proto: no-op build" "$ov/tree/warm" "$BUILD"
+	build_row "overlay-$proto: first build (lower target warm)" warm "$BUILD"
+	build_row "overlay-$proto: no-op build" warm "$BUILD"
 	checkpoint_json='{"checkout":"warm","label":"warm"}'
 	fork_json='{"checkout":"warm","name":"child"}'
 	measure "overlay-$proto: checkpoint" "$base" 'ctl snap "$checkpoint_json"'
 	measure "overlay-$proto: fork" "$base" 'ctl fork "$fork_json"'
-	measure "overlay-$proto: first build after warm fork" "$ov/tree/child" "$BUILD"
-	measure "overlay-$proto: incremental (touch)" "$ov/tree/warm" "touch $TOUCH && $BUILD"
+	build_row "overlay-$proto: first build after warm fork" child "$BUILD"
+	build_row "overlay-$proto: incremental (touch)" warm "touch $(printf '%q' "$TOUCH") && $BUILD"
 	note "overlay-$proto: upper after warm rows" "$(du -sh "$ov/state/uppers" | cut -f1), $(find "$ov/state/uppers" -type f | wc -l | tr -d ' ') files"
-	measure "overlay-$proto: cold build, target in upper" "$ov/tree/warm" "CARGO_TARGET_DIR=target-$proto $BUILD"
+	build_row "overlay-$proto: cold build, target in upper" warm "CARGO_TARGET_DIR=target-$proto $BUILD"
 	note "overlay-$proto: upper after cold row" "$(du -sh "$ov/state/uppers" | cut -f1)"
 	cleanup
 	server=

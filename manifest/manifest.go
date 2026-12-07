@@ -51,6 +51,8 @@ type Daemon struct {
 	State      string
 	Mount      string
 	Proto      string
+	Hook       string
+	HookServer string
 	Memory     string
 	Fsync      string
 	BlobCache  string
@@ -76,7 +78,7 @@ type Manifest struct {
 // daemonKeys are the settings only the user-wide manifest may set, each with
 // the YAML type it accepts besides a string or null ("" for none).
 var daemonKeys = map[string]string{
-	"state": "", "mount": "", "proto": "",
+	"state": "", "mount": "", "proto": "", "hook": "!!bool", "hook_server": "!!bool",
 	"memory": "!!int", "fsync": "!!bool", "blob_cache": "!!int", "atime": "!!bool", "allow_other": "!!bool",
 	"git_remotes": "!!bool", "git_hooks": "!!bool", "local": "", "stale_purge": "!!int",
 	"nfs_io_size": "!!int", "nfs_nointr": "!!bool", "nfs_xattrs": "!!bool",
@@ -215,6 +217,8 @@ type fileSchema struct {
 	State      string           `yaml:"state"`
 	Mount      string           `yaml:"mount"`
 	Proto      string           `yaml:"proto"`
+	Hook       string           `yaml:"hook"`
+	HookServer string           `yaml:"hook_server"`
 	Memory     string           `yaml:"memory"`
 	Fsync      string           `yaml:"fsync"`
 	BlobCache  string           `yaml:"blob_cache"`
@@ -246,7 +250,7 @@ func parseLayer(data []byte, display string, user bool) (layer, error) {
 	if root.Kind != yaml.MappingNode {
 		return layer{}, fmt.Errorf("%s:%d: expected a mapping with rules, cache and env", display, root.Line)
 	}
-	if err := checkKeys(root, display, "", "rules", "cache", "env", "state", "mount", "proto", "memory", "fsync", "blob_cache", "atime", "allow_other", "git_remotes", "git_hooks", "nfs_io_size", "nfs_nointr", "nfs_xattrs", "local", "stale_purge"); err != nil {
+	if err := checkKeys(root, display, "", "rules", "cache", "env", "state", "mount", "proto", "hook", "hook_server", "memory", "fsync", "blob_cache", "atime", "allow_other", "git_remotes", "git_hooks", "nfs_io_size", "nfs_nointr", "nfs_xattrs", "local", "stale_purge"); err != nil {
 		return layer{}, err
 	}
 	for i := 0; i+1 < len(root.Content); i += 2 {
@@ -259,7 +263,7 @@ func parseLayer(data []byte, display string, user bool) (layer, error) {
 			if p := v.Value; v.Kind == yaml.ScalarNode && p != "" && !strings.HasPrefix(p, "~/") && !filepath.IsAbs(p) && !(k == "mount" && driveLetter(p)) {
 				return layer{}, fmt.Errorf("%s:%d: %s must be an absolute path or start with ~/", display, v.Line, k)
 			}
-		case "proto", "memory", "fsync", "blob_cache", "atime", "allow_other", "git_remotes", "git_hooks", "nfs_io_size", "nfs_nointr", "nfs_xattrs", "local", "stale_purge":
+		case "proto", "hook", "hook_server", "memory", "fsync", "blob_cache", "atime", "allow_other", "git_remotes", "git_hooks", "nfs_io_size", "nfs_nointr", "nfs_xattrs", "local", "stale_purge":
 			if !user {
 				return layer{}, fmt.Errorf("%s:%d: %q is read only from %s", display, root.Content[i].Line, k, userFile)
 			}
@@ -293,7 +297,7 @@ func parseLayer(data []byte, display string, user bool) (layer, error) {
 		return layer{}, yamlError(display, err)
 	}
 	l := layer{env: f.Env, daemon: Daemon{
-		State: f.State, Mount: f.Mount, Proto: f.Proto, Memory: f.Memory,
+		State: f.State, Mount: f.Mount, Proto: f.Proto, Hook: f.Hook, HookServer: f.HookServer, Memory: f.Memory,
 		Fsync: f.Fsync, BlobCache: f.BlobCache, Atime: f.Atime, AllowOther: f.AllowOther, GitRemotes: f.GitRemotes, GitHooks: f.GitHooks, NFSIOSize: f.NFSIOSize,
 		NFSNoIntr: f.NFSNoIntr, NFSXattrs: f.NFSXattrs, Local: f.Local, StalePurge: f.StalePurge,
 	}}

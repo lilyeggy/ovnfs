@@ -213,6 +213,44 @@ func (v bottom) Open(p string) (overlay.Content, error) {
 	return c, nil
 }
 
+// OpenHost returns an unguarded local backing for an overlay handoff. A
+// captured/fenced source must validate every read; an LFS or store object
+// is content, not the checkout's host file, even when opened as an os.File.
+func (v bottom) OpenHost(p string) (*os.File, error) {
+	p = overlay.Clean(p)
+	e, err := v.resolve(p)
+	if err != nil {
+		return nil, err
+	}
+	if !e.info.Mode().IsRegular() {
+		return nil, &fs.PathError{Op: "open", Path: p, Err: syscall.EINVAL}
+	}
+	if e.snapshot {
+		return v.c.files.openFile(p)
+	}
+	if !e.live {
+		return nil, overlay.ErrNeedMaterialize
+	}
+	fd, err := hostfile.Open(e.host)
+	if err != nil {
+		return nil, inView("open", p, err)
+	}
+	opened, err := fd.Stat()
+	if err != nil {
+		fd.Close()
+		return nil, err
+	}
+	info := e.info
+	if i, ok := info.(hostInfo); ok {
+		info = i.FileInfo
+	}
+	if !os.SameFile(info, opened) {
+		fd.Close()
+		return nil, overlay.ErrNeedMaterialize
+	}
+	return fd, nil
+}
+
 // OpenInfo resolves p once and opens its regular-file content alongside its
 // FileInfo (overlay.InfoOpener). Non-regular entries return (nil, info, nil).
 func (v bottom) OpenInfo(p string) (overlay.Content, os.FileInfo, error) {
@@ -228,7 +266,10 @@ func (v bottom) OpenInfo(p string) (overlay.Content, os.FileInfo, error) {
 	if e.snapshot {
 		// The snapshot is the checkout's own and never changes.
 		c, err := v.c.files.openFile(p)
-		return c, e.info, err
+		if err != nil {
+			return nil, nil, err
+		}
+		return overlay.FrozenContent{File: c}, e.info, nil
 	}
 	if e.fenced {
 		c, err := v.openFenced(p, e)
@@ -484,6 +525,8 @@ func copyContent(c overlay.Content, dst string, mode os.FileMode) error {
 	switch f := c.(type) {
 	case *os.File:
 		return clone.FD(f, dst, mode)
+	case overlay.FrozenContent:
+		return clone.FD(f.File, dst, mode)
 	case *sourceFile:
 		return f.copyTo(dst, mode)
 	case *fencedFile:

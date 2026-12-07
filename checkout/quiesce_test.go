@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/stencil-hq/ovnfs/api"
+	"github.com/stencil-hq/ovnfs/overlay"
 	"github.com/stencil-hq/ovnfs/peer"
 	"github.com/stencil-hq/ovnfs/store"
 )
@@ -527,6 +529,189 @@ func BenchmarkQuiesceNoWriteCache(b *testing.B) {
 			b.Fatal(err)
 		}
 		release()
+	}
+}
+
+func TestQuiesceNamedBarriers(t *testing.T) {
+	f := newFixture(t)
+	f.newCheckout(t.TempDir(), "co")
+	var events []string
+	gate := func(name string, fail bool) func(context.Context) (func(), error) {
+		return func(context.Context) (func(), error) {
+			events = append(events, name)
+			release := func() { events = append(events, "-"+name) }
+			if fail {
+				return release, errors.New("drain failed")
+			}
+			return release, nil
+		}
+	}
+	f.reg.config.Quiesce = gate("client", false)
+	stale := f.reg.AddWriteBarrier("nfs", gate("obsolete", false))
+	f.reg.SetWriteBarrier(gate("nfs", false))
+	stale()
+	cancel := f.reg.AddWriteBarrier("shm", gate("shm", true))
+	if _, err := f.reg.Quiesce(t.Context()); err == nil {
+		t.Fatal("snapshot admitted with a failed write cache")
+	}
+	if want := []string{"client", "nfs", "shm", "-shm", "-nfs", "-client"}; !slices.Equal(events, want) {
+		t.Fatalf("partial unwind = %v, want %v", events, want)
+	}
+	events = nil
+	var s Session
+	if err := f.reg.EnterExcluding("shm", "co", &s); err != nil {
+		t.Fatal(err)
+	}
+	s.Done()
+	if !slices.Equal(events, []string{"nfs", "-nfs"}) {
+		t.Fatalf("SHM admission = %v", events)
+	}
+	cancel()
+	events = nil
+	if err := f.reg.Enter("absent", &s); err == nil {
+		t.Fatal("absent checkout admitted")
+	}
+	if !slices.Equal(events, []string{"nfs", "-nfs"}) {
+		t.Fatalf("failed admission leaked a hold: %v", events)
+	}
+	f.reg.config.Quiesce = nil
+	f.reg.SetWriteBarrier(nil)
+}
+
+func TestFreezePreservesMappedInodeAcrossRestart(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("SHM writable mappings are Unix-only")
+	}
+	f := newFixture(t)
+	f.newCheckout(t.TempDir(), "co")
+	f.put("co", "d/mapped", "before")
+	var s Session
+	if err := f.reg.Enter("co", &s); err != nil {
+		t.Fatal(err)
+	}
+	fd, _, _, err := s.FS.SpillAndOpenHost("d/mapped", true)
+	s.Done()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.Close()
+	f.reg.Close()
+	f.open() // No SHM server (and no knowledge of the process holding fd).
+	if err := f.reg.Enter("co", &s); err != nil {
+		t.Fatal(err)
+	}
+	err = s.FS.Rename("d/mapped", "d/moved")
+	if err == nil {
+		err = s.FS.Link("d/moved", "alias")
+	}
+	s.Done()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.put("co", "d/mapped", "replacement")
+	before := "before"
+	for i, tc := range []struct{ child, after string }{{"first", "after!"}, {"second", "again!"}} {
+		if i != 0 {
+			f.reg.Close()
+			f.open()
+		}
+		if _, err := f.reg.Fork(t.Context(), api.ForkArgs{Checkout: "co", Name: tc.child}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fd.WriteAt([]byte(tc.after), 0); err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range []string{"d/moved", "alias"} {
+			if got := f.read(tc.child, p); got != before {
+				t.Fatalf("mapped write changed %s/%s: %q, want %q", tc.child, p, got, before)
+			}
+			if got := f.read("co", p); got != tc.after {
+				t.Fatalf("live %s detached from mapping: %q, want %q", p, got, tc.after)
+			}
+		}
+		if err := f.reg.Enter("co", &s); err != nil {
+			t.Fatal(err)
+		}
+		_, pinnedReplacement := s.FS.UpperFile("d/mapped")
+		s.Done()
+		if pinnedReplacement {
+			t.Fatal("freeze kept the unrelated occupant of the original path in the upper")
+		}
+		before = tc.after
+	}
+}
+
+func TestMappedFreezeReplayAndRollback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("SHM writable mappings are Unix-only")
+	}
+	state := t.TempDir()
+	upper, layer := filepath.Join(state, "upper"), filepath.Join(state, "layer")
+	view, err := overlay.New(upper, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := view.Create("mapped")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Write([]byte("point in time")); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fd, _, _, err := view.SpillAndOpenHost("mapped", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.Close()
+	paths, err := view.StageMappedFiles("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(upper, layer); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(upper, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The daemon died after publishing the live link but before replacing
+	// the frozen name with its staged copy.
+	if err := os.Link(filepath.Join(layer, "mapped"), filepath.Join(upper, "mapped")); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := overlay.InstallMappedFiles(layer, upper, paths); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := fd.WriteAt([]byte("live "), 0); err != nil {
+		t.Fatal(err)
+	}
+	frozen, err := os.ReadFile(filepath.Join(layer, "mapped"))
+	if err != nil || string(frozen) != "point in time" {
+		t.Fatalf("replayed snapshot = %q, %v", frozen, err)
+	}
+	if err := overlay.RestoreMappedFiles(layer, upper, paths); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(upper); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(layer, upper); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := os.ReadFile(filepath.Join(upper, "mapped"))
+	if err != nil || string(restored) != "live  in time" {
+		t.Fatalf("rolled-back upper = %q, %v", restored, err)
+	}
+	view, err = overlay.New(upper, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if paths, err := view.StageMappedFiles(""); err != nil || !slices.Equal(paths, []string{"mapped"}) {
+		t.Fatalf("rolled-back mapping not pinned on reopen: paths=%v err=%v", paths, err)
 	}
 }
 

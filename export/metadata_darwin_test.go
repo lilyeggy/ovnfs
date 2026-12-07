@@ -11,7 +11,37 @@ import (
 
 	"github.com/stencil-hq/ovnfs/checkout"
 	"github.com/stencil-hq/ovnfs/overlay"
+	"golang.org/x/sys/unix"
 )
+
+func TestSHMNativeAttrsCopyUp(t *testing.T) {
+	f := newStack(t, map[string]string{"program": "source"})
+	f.create(t, "co")
+	shm := f.export.SHM()
+	if err := shm.Symlink("program", "co/link"); err != nil {
+		t.Fatal(err)
+	}
+	created := time.Unix(1_500_000_000, 321)
+	flags := uint32(unix.UF_NODUMP)
+	if err := shm.SetNativeAttrs("co/link", true, &created, &flags); err != nil {
+		t.Fatal(err)
+	}
+	info, err := f.export.NFS().Lstat("co/program")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := info.Sys().(*syscall.Stat_t)
+	if st.Flags&flags == 0 || !time.Unix(st.Birthtimespec.Unix()).Equal(created) {
+		t.Fatalf("checkout native attrs: flags %#x, birth %+v", st.Flags, st.Birthtimespec)
+	}
+	donor, err := os.Lstat(f.lower + "/program")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if donor.Sys().(*syscall.Stat_t).Flags&flags != 0 {
+		t.Fatal("BSD flags escaped into the source folder")
+	}
+}
 
 // smbNativeTime converts a native timestamp to SMB's 100ns Windows epoch.
 func smbNativeTime(ts syscall.Timespec) uint64 {

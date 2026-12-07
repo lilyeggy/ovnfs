@@ -33,6 +33,9 @@ var Features = []string{"new.base", "diff.binary", "ls.select", "rm.sticky_snaps
 	"pull.folder", "apply.atomic", "rm.keep_commits", "diff.paths", "diff.stat", "new.base_checkout", "glob.git_markers", "land.rebase",
 	"land.skip_dirty", "new.session", "fork.session", "rm.if_id", "rm.if_touched", "drop.if_unused", FeatureTouchSplice}
 
+// FeatureHookSHM advertises support for the shared-memory hook transport.
+const FeatureHookSHM = "hook.shm"
+
 // FeatureTouchSplice advertises binary post-merge splice batches to the local omp daemon.
 const FeatureTouchSplice = "touch.splice"
 
@@ -132,6 +135,9 @@ type Status struct {
 	Mount        string  `json:"mount"`
 	State        string  `json:"state"`
 	Socket       string  `json:"socket"` // admin socket clients dial for these operations
+	HookSocket   string  `json:"hook_socket,omitempty"`
+	HookSessions int     `json:"hook_sessions,omitempty"`
+	HookOFDs     int     `json:"hook_ofds,omitempty"`
 	Checkouts    int     `json:"checkouts"`
 	Snapshots    int     `json:"snapshots"`
 	Bases        int     `json:"bases"`

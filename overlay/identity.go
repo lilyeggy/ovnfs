@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"sync"
+	"sync/atomic"
 
 	"github.com/stencil-hq/ovnfs/internal/ident"
 )
@@ -107,6 +108,7 @@ func sameEntry(a, b os.FileInfo) bool {
 // hold an attribute, and, for an upper, the allocator of new ones.
 type idStore struct {
 	known  identities
+	pins   atomic.Pointer[mappedPins]
 	table  *idTable
 	syn    *synthetic // nil for a frozen layer, which is never written
 	fresh  bool       // the volume reuses inode numbers: every entry gets a Synthetic identity
@@ -127,7 +129,8 @@ func newUpperStore(root string, layers []*Layer) (*idStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &idStore{table: table, syn: syn, fresh: fresh}, nil
+	store := &idStore{table: table, syn: syn, fresh: fresh}
+	return store, store.loadMappedPins(root, true)
 }
 
 // layerStore opens the identities of raw layer directory root, read-only.
@@ -454,6 +457,7 @@ func describe(name string, info os.FileInfo, s *idStore) (os.FileInfo, error) {
 			s.known.remember(key, id)
 		}
 	}
+	info = s.visibleLinks(info, key)
 	if id == 0 {
 		if nativeIdentity {
 			return info, nil

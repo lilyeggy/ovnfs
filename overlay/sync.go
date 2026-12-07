@@ -3,6 +3,7 @@ package overlay
 import (
 	"errors"
 	"os"
+	"path"
 	"path/filepath"
 	"syscall"
 
@@ -80,23 +81,75 @@ func (f *FS) SyncFile(name string, id ident.ID, opened billy.File) error {
 	return nil // The bottom received no writes.
 }
 
+// SyncDir makes the namespace of directory id durable, including direct
+// children not yet on disk. Immutable directories need only their upper
+// ancestors synced (a rename may have redirected a tree there).
+func (f *FS) SyncDir(name string, id ident.ID) error {
+	p := Clean(name)
+	f.await(p)
+	f.staging.RLock()
+	defer f.staging.RUnlock()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.loadIndex(); err != nil {
+		return err
+	}
+	for {
+		if err := f.idleOps(p); err != nil {
+			return err
+		}
+		at, _, info, err := f.syncEntry(p, id)
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return syscall.ENOTDIR
+		}
+		if at != p {
+			p = at
+			continue
+		}
+		if f.upper == "" {
+			return nil
+		}
+		if len(f.files) != 0 {
+			for n := range f.index.children[p] {
+				child := path.Join(p, n)
+				if m := f.files[child]; m != nil {
+					if err := f.spillAs(m, child); err != nil {
+						return err
+					}
+				}
+			}
+			if f.queuedOn(p) != nil {
+				continue // spilled aliases must reach the host before fsync
+			}
+		}
+		break
+	}
+	for p != "" && f.index.entries[p].Kind != KindDir {
+		p = parent(p)
+	}
+	if _, ok := f.unsettled[p]; ok {
+		if err := f.settleDir(p, f.up(p)); err != nil {
+			return err
+		}
+	}
+	if err := f.settleAncestors(p); err != nil {
+		return err
+	}
+	if err := syncIdentityTable(f.upper); err != nil {
+		return err
+	}
+	return syncHostDirs(f.upper, p)
+}
+
 // syncSource verifies the path hint or finds the current name of a moved
 // entry. The caller holds f.mu at least shared.
 func (f *FS) syncSource(p string, id ident.ID) (string, source, error) {
-	src, info, err := f.lookupRead(p)
-	if err != nil && !missing(err) {
+	p, src, info, err := f.syncEntry(p, id)
+	if err != nil {
 		return "", source{}, err
-	}
-	if err != nil || handleID(info) != id {
-		var ok bool
-		p, ok = f.locate(id)
-		if !ok {
-			return "", source{}, syscall.ESTALE
-		}
-		src, info, err = f.lookupRead(p)
-		if err != nil {
-			return "", source{}, err
-		}
 	}
 	if info.IsDir() {
 		return "", source{}, syscall.EISDIR
@@ -105,6 +158,22 @@ func (f *FS) syncSource(p string, id ident.ID) (string, source, error) {
 		return "", source{}, syscall.EINVAL
 	}
 	return p, src, nil
+}
+
+func (f *FS) syncEntry(p string, id ident.ID) (string, source, os.FileInfo, error) {
+	src, info, err := f.lookupRead(p)
+	if err != nil && !missing(err) {
+		return "", source{}, nil, err
+	}
+	if err != nil || handleID(info) != id {
+		var ok bool
+		p, ok = f.locate(id)
+		if !ok {
+			return "", source{}, nil, syscall.ESTALE
+		}
+		src, info, err = f.lookupRead(p)
+	}
+	return p, src, info, err
 }
 
 // spillForSync takes the exclusive lock only for the spill, not for the
@@ -140,6 +209,16 @@ func syncHostFile(root, p string, fd *os.File) (err error) {
 			}
 		}()
 	}
+	if err := syncIdentityTable(root); err != nil {
+		return err
+	}
+	if err := syncHostDirs(root, parent(p)); err != nil {
+		return err
+	}
+	return fd.Sync()
+}
+
+func syncIdentityTable(root string) error {
 	// Where xattrs are unavailable, the handle's identity lives in a log,
 	// not on the data inode. Directory fsync alone does not flush that log.
 	table, err := hostfile.OpenFile(filepath.Join(root, tableName), os.O_RDWR, 0)
@@ -149,9 +228,12 @@ func syncHostFile(root, p string, fd *os.File) (err error) {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	// A spill can publish a new name below copied-up directories. Sync the
-	// names before the file's final sync (F_FULLFSYNC on Darwin).
-	for dir := parent(p); ; dir = parent(dir) {
+	return nil
+}
+
+// syncHostDirs flushes dir and every ancestor through the parent of the upper.
+func syncHostDirs(root, dir string) error {
+	for ; ; dir = parent(dir) {
 		if err := durable.Dir(filepath.Join(root, filepath.FromSlash(dir))); err != nil {
 			return err
 		}
@@ -159,8 +241,5 @@ func syncHostFile(root, p string, fd *os.File) (err error) {
 			break
 		}
 	}
-	if err := durable.Dir(filepath.Dir(root)); err != nil {
-		return err
-	}
-	return fd.Sync()
+	return durable.Dir(filepath.Dir(root))
 }

@@ -5,7 +5,9 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-git/go-billy/v5"
@@ -25,7 +27,96 @@ type Recall struct {
 
 // OnRecall registers the frontend's cache invalidation hook; daemon changes
 // and changes through other export views invoke fn, which must not block.
-func (e *Export) OnRecall(fn func(Recall)) { e.fs.onRecall.Store(&fn) }
+func (e *Export) OnRecall(fn func(Recall)) {
+	if fn == nil {
+		e.fs.recalls.primary.Store(nil)
+	} else {
+		e.fs.recalls.primary.Store(&fn)
+	}
+}
+
+// AddRecall subscribes a nonblocking observer to recalls alongside the primary hook.
+func (e *Export) AddRecall(fn func(Recall)) (cancel func()) { return e.fs.recalls.extra.add(fn) }
+
+// Mutation says how much of a checkout a frontend change touched, so an
+// observer that caches by path ([Export.OnMutate]) drops no more than that.
+type Mutation uint8
+
+const (
+	// MutateData changed the content or attributes of the path alone.
+	MutateData Mutation = iota
+	// MutateEntry made the path appear or disappear: its parent's listing
+	// and attributes changed with it.
+	MutateEntry
+	// MutateTree invalidates the slot's path proofs: a moved subtree or a
+	// retained file whose backing changed independently of its current name.
+	MutateTree
+)
+
+// OnMutate subscribes to successful frontend changes; exportPath is relative
+// to the export root.
+func (e *Export) OnMutate(fn func(slot uint16, exportPath string, kind Mutation)) (cancel func()) {
+	return e.rt.mutations.add(fn)
+}
+
+// observers publishes immutable registration snapshots for lock-free notification.
+type observers[T any] struct {
+	list atomic.Pointer[[]*T]
+}
+
+func (o *observers[T]) add(fn T) func() {
+	for {
+		old := o.list.Load()
+		var entries []*T
+		if old != nil {
+			entries = *old
+		}
+		next := append(slices.Clip(entries), &fn)
+		if o.list.CompareAndSwap(old, &next) {
+			break
+		}
+	}
+	return func() {
+		for {
+			old := o.list.Load()
+			if old == nil {
+				return
+			}
+			i := slices.Index(*old, &fn)
+			if i < 0 {
+				return
+			}
+			var ptr *[]*T
+			if len(*old) > 1 {
+				next := slices.Delete(slices.Clone(*old), i, i+1)
+				ptr = &next
+			}
+			if o.list.CompareAndSwap(old, ptr) {
+				return
+			}
+		}
+	}
+}
+
+type recallObservers struct {
+	primary atomic.Pointer[func(Recall)]
+	extra   observers[func(Recall)]
+}
+
+func (o *recallObservers) active() bool {
+	return o != nil && (o.primary.Load() != nil || o.extra.list.Load() != nil)
+}
+
+func (o *recallObservers) notify(r Recall) {
+	if fn := o.primary.Load(); fn != nil {
+		(*fn)(r)
+	}
+	if entries := o.extra.list.Load(); entries != nil {
+		for _, fn := range *entries {
+			(*fn)(r)
+		}
+	}
+}
 
 // OnInvalidate registers fn to run whenever the daemon has changed checkout
 // name behind the file protocols ([Export.Invalidate]) or retired it
@@ -89,21 +180,20 @@ func (e *Export) Quiet() *Nodes {
 // export path p, are stale, as the Nodes view does before each change it
 // makes. Id 0 names nothing and recalls nothing.
 func (e *Export) Recall(id uint64, p string) {
-	if fn := e.fs.onRecall.Load(); fn != nil && id != 0 {
-		(*fn)(Recall{First: id, Last: id, Path: p})
+	if id != 0 {
+		e.fs.recalls.notify(Recall{First: id, Last: id, Path: p})
 	}
 }
 
 // recall tells the protocol layer that clients' cached copies of the named
 // export paths are stale. Paths that do not exist have nothing cached.
 func (n *nodeFS) recall(paths ...string) {
-	fn := n.onRecall.Load()
-	if fn == nil {
+	if !n.recalls.active() {
 		return
 	}
 	for _, p := range paths {
 		if id := n.rt.id(p); id != 0 {
-			(*fn)(Recall{First: id, Last: id, Path: p})
+			n.recalls.notify(Recall{First: id, Last: id, Path: p})
 		}
 	}
 }
@@ -158,8 +248,7 @@ func (e *Export) Invalidate(checkout string, paths, trees []string) {
 	// The daemon may have moved or removed entries behind the overlay.
 	e.rt.paths.invalid.Add(1)
 	e.watchers.notify(checkout)
-	fn := e.fs.onRecall.Load()
-	if fn == nil {
+	if !e.fs.recalls.active() {
 		return
 	}
 	slot, _, ok := e.rt.reg.Slot(checkout)
@@ -168,7 +257,7 @@ func (e *Export) Invalidate(checkout string, paths, trees []string) {
 	}
 	first, last := slotIDs(slot)
 	for _, t := range trees {
-		(*fn)(Recall{First: first, Last: last, Path: path.Join(checkout, t)})
+		e.fs.recalls.notify(Recall{First: first, Last: last, Path: path.Join(checkout, t)})
 	}
 	for _, p := range paths {
 		full := path.Join(checkout, p)
@@ -176,10 +265,10 @@ func (e *Export) Invalidate(checkout string, paths, trees []string) {
 		switch {
 		case err == nil:
 			if id := e.rt.entryID(checkout, info); id != 0 {
-				(*fn)(Recall{First: id, Last: id, Path: full})
+				e.fs.recalls.notify(Recall{First: id, Last: id, Path: full})
 			}
 		case errors.Is(err, fs.ErrNotExist):
-			(*fn)(Recall{First: first, Last: last, Path: full})
+			e.fs.recalls.notify(Recall{First: first, Last: last, Path: full})
 		}
 	}
 }

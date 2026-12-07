@@ -186,58 +186,59 @@ type Config struct {
 
 // Registry owns the live checkout namespace and all retained snapshot objects.
 type Registry struct {
-	mu           sync.RWMutex
-	config       Config
-	writeBarrier atomic.Pointer[func(context.Context) (func(), error)] // NFS write-behind; installed before serving
-	mounts       []string                                              // config.Mount and its resolved spelling; see underMount
-	store        *store.Store
-	node         string
-	stateLock    *os.File
-	checkouts    map[string]*checkoutRecord
-	snapshots    map[string]*snapRecord
-	lineage      map[string]*snapRecord
-	bases        map[string]*baseRecord
-	layers       map[string]*layerRecord
-	intents      map[string]diskIntent
-	reserved     map[string]bool
-	nextSnapshot uint64
-	nextSlot     uint16                     // where the next slot search starts (see allocSlotLocked)
-	nextLife     uint32                     // the last Life assigned
-	bySlot       map[uint16]*checkoutRecord // registered checkouts by checkoutMeta.Slot
-	proto        string
-	port         int
-	rootTime     atomic.Int64 // unix nanoseconds of the export root's mtime (see RootTime); written under mu
-	closed       bool
-	operations   sync.WaitGroup
-	hashes       sync.WaitGroup
-	hasher       *hasher
-	gcWake       chan struct{}
-	trashWake    chan chan struct{} // nil wakes the reaper; a non-nil channel is closed after that pass
-	relieving    atomic.Bool        // a relieveTrash runs
-	trash        sync.WaitGroup     // emptyTrash and relieveTrash; Close does not wait, tests do
-	noticeWake   chan struct{}
-	stop         chan struct{}
-	workers      sync.WaitGroup
-	remotesMu    sync.Mutex // serializes rewrites of source repositories' checkout remotes
-	noticeMu     sync.Mutex
-	notices      []baseNotice
-	closeOnce    sync.Once
-	closeErr     error
-	watcher      *watch.Watcher // nil where folder events are unsupported
-	watchWake    chan struct{}
-	watchMu      sync.Mutex              // held while the watched folder set changes
-	watched      map[string]bool         // watchMu: folders the watcher was given
-	folders      map[string]*reuseFolder // r.mu: folders whose creates reuse captures, by source root
-	rootsMu      sync.Mutex
-	roots        map[string]string        // rootsMu: folders a create named, by their resolved source root
-	resolving    map[string]chan struct{} // rootsMu: folders being resolved, closed when done
-	applying     folderLocks              // source folders an apply is reading and writing
-	mirror       *mirror                  // git upstream content of attached checkouts
-	commits      stateCommits             // durable state commits requested outside r.mu
-	writes       stateWrites              // orders state.json writes
-	prepares     chan struct{}            // a slot per checkout being prepared on a warm capture
-	cachesMu     sync.Mutex               // guards baseRecord.caches and deadCaches; taken after r.mu, never before
-	deadCaches   []deadCaches             // cachesMu: cache snapshots no checkout uses, for collectGarbage
+	mu                  sync.RWMutex
+	config              Config
+	writeBarriers       atomic.Pointer[[]writeBarrierEntry] // immutable registration snapshot
+	generationObservers map[*func(uint16)]struct{}          // registry lock; callbacks must not reenter it
+	mounts              []string                            // config.Mount and its resolved spelling; see underMount
+	store               *store.Store
+	node                string
+	stateLock           *os.File
+	checkouts           map[string]*checkoutRecord
+	snapshots           map[string]*snapRecord
+	lineage             map[string]*snapRecord
+	bases               map[string]*baseRecord
+	layers              map[string]*layerRecord
+	intents             map[string]diskIntent
+	reserved            map[string]bool
+	nextSnapshot        uint64
+	nextSlot            uint16                     // where the next slot search starts (see allocSlotLocked)
+	nextLife            uint32                     // the last Life assigned
+	bySlot              map[uint16]*checkoutRecord // registered checkouts by checkoutMeta.Slot
+	proto               string
+	port                int
+	rootTime            atomic.Int64 // unix nanoseconds of the export root's mtime (see RootTime); written under mu
+	closed              bool
+	operations          sync.WaitGroup
+	hashes              sync.WaitGroup
+	hasher              *hasher
+	gcWake              chan struct{}
+	trashWake           chan chan struct{} // nil wakes the reaper; a non-nil channel is closed after that pass
+	relieving           atomic.Bool        // a relieveTrash runs
+	trash               sync.WaitGroup     // emptyTrash and relieveTrash; Close does not wait, tests do
+	noticeWake          chan struct{}
+	stop                chan struct{}
+	workers             sync.WaitGroup
+	remotesMu           sync.Mutex // serializes rewrites of source repositories' checkout remotes
+	noticeMu            sync.Mutex
+	notices             []baseNotice
+	closeOnce           sync.Once
+	closeErr            error
+	watcher             *watch.Watcher // nil where folder events are unsupported
+	watchWake           chan struct{}
+	watchMu             sync.Mutex              // held while the watched folder set changes
+	watched             map[string]bool         // watchMu: folders the watcher was given
+	folders             map[string]*reuseFolder // r.mu: folders whose creates reuse captures, by source root
+	rootsMu             sync.Mutex
+	roots               map[string]string        // rootsMu: folders a create named, by their resolved source root
+	resolving           map[string]chan struct{} // rootsMu: folders being resolved, closed when done
+	applying            folderLocks              // source folders an apply is reading and writing
+	mirror              *mirror                  // git upstream content of attached checkouts
+	commits             stateCommits             // durable state commits requested outside r.mu
+	writes              stateWrites              // orders state.json writes
+	prepares            chan struct{}            // a slot per checkout being prepared on a warm capture
+	cachesMu            sync.Mutex               // guards baseRecord.caches and deadCaches; taken after r.mu, never before
+	deadCaches          []deadCaches             // cachesMu: cache snapshots no checkout uses, for collectGarbage
 }
 
 // checkoutRecord holds one freeze lock for all calls against a live folder.
@@ -330,6 +331,9 @@ func (s *Session) pin(h *checkoutRecord) {
 	s.resume = nil
 	s.done.Store(false)
 }
+
+// Slot returns the pinned checkout's export slot and life.
+func (s *Session) Slot() (uint16, uint32) { return s.record.meta.Slot, s.record.meta.Life }
 
 // Touch records that the call changed the checkout, for [api.Checkout.Touched].
 // The time recorded always advances, past the checkout's creation too, also

@@ -40,7 +40,7 @@ func relinked(info os.FileInfo, delta int) (os.FileInfo, bool) {
 	for ; delta > 0; delta-- {
 		c.Nlink++
 	}
-	for ; delta < 0 && c.Nlink > 1; delta++ {
+	for ; delta < 0 && c.Nlink > 0; delta++ {
 		c.Nlink--
 	}
 	return timedInfo{FileInfo: inner, mtime: mtime, sys: &c}, true

@@ -8,6 +8,101 @@ One daemon serves every checkout as a folder of a single mount.
 | Linux | FUSE | `nfs`, `smb` (mounting them needs root) | `fusermount3` |
 | Windows | WinFsp where installed and the SMB client dials only port 445, else SMB | `smb`, `winfsp` | [WinFsp](https://winfsp.dev) for `winfsp` |
 
+## User-mode hook
+
+The hook runs in a selected, dynamically linked program. Instead of asking the
+kernel mount for a checkout file, supported libc calls address the daemon's
+existing export. Other processes continue to use NFS, FUSE or SMB. Windows
+continues to use its existing frontends.
+
+Build the CLI, library, and benchmark probe together (`make build`; use
+`bin/ovnfs` below). To enable the hook on an existing daemon, using the same
+state and mount options as usual:
+
+```sh
+ovnfs config set hook_server true
+ovnfs restart
+ovnfs hook --checkout app -- /path/to/your/program
+ovnfs run --hook . -- /path/to/your/program
+ovnfs bench --compare
+```
+
+`hook` uses an existing checkout; `run --hook` creates a disposable one.
+`serve --hook-server` enables the socket for a single foreground daemon.
+`serve --proto hook` runs **without a kernel mount**: its checkout paths work
+only inside hooked programs or through daemon operations like `diff`. Use
+`--state` and `--mount` pointing to fresh directories to try mountless mode
+without changing a running daemon. `ovnfs status` reports the hook socket
+and active sessions. `--lib` (or `OVNFS_HOOK_LIB`) selects a library explicitly;
+`make build-embed` packages one inside the binary.
+
+Each attached process gets mapped submission queues, completion queues and
+payload buffers. Control messages and wakeups use private Unix sockets; file
+bytes do not travel over those sockets. On the queued path, ordinary `pread`
+and `pwrite` still copy bytes between application buffers and shared memory.
+For applications that control their own buffers, [`ovnfs_io.h`](../hook/include/ovnfs_io.h)
+exposes `ovnfs_io_borrow`, `ovnfs_io_submit` and `ovnfs_io_release`. Write directly into
+a borrowed buffer, or read the result in place. One submission publishes up to 64
+independent positioned operations together; check each result for a short transfer
+or a negative errno. Keep buffers until the call returns. A batch is not a
+transaction or a durability barrier.
+
+**Local reads.** `open` still goes to the daemon: a path missing from a bounded
+index is not permission to read the source folder. For eligible read-only
+regular files it returns a ticket for an entry in a 1 MiB read-only shared
+table (1,024 entries). Intact captured sources, raw files in frozen layers
+and private frozen snapshots can qualify; writable uppers, guarded cache
+roots, and memory- or store-only content do not. Each process can retain
+up to 16 private read-only backing descriptors. The hook checks the opened
+inode, size and nanosecond mtime before using a descriptor.
+
+A captured **live source** can change during `pread`, so the hook reads into a
+private buffer and rechecks the file and grant before exposing the bytes.
+If the source changes, the hook uses the existing daemon handle for captured
+bytes. A large read that already delivered a validated prefix can return
+that short count; it never exposes bytes from a rejected chunk. For a
+backing the daemon attests is **immutable**, the hook instead
+validates the grant before I/O and reads from the pinned inode straight into
+the application's buffer or iovecs. A concurrent revocation can retire the
+next read without changing the bytes of a read already admitted. Neither path
+reopens the logical name. New opens, writes and namespace operations remain
+authoritative at the daemon.
+
+A 32 KiB blocked Bloom filter records changed paths in the shared epoch
+mapping. It resolves false conflicts in the ordinary path-hash counters:
+a write to a *different* path that collides in a counter need not revoke
+the ticket. Only absence in the same filter generation is evidence. A
+possible match, eviction or rotated block is never grounds to grant local
+access. Checkout retirement and tree changes invalidate routes separately.
+The filter is a negative test for *changes*, not a membership test for files.
+`go test ./shmfs -run '^$' -bench BenchmarkRouteChangeFilter -benchtime=1x`
+compares its false-conflict rate with equal-sized hash counters as the number
+of distinct changes grows.
+
+**Compatibility:** This is libc interposition, not syscall interception or a
+sandbox. Use original programs whose loader permits the library. macOS system
+tools, executables requiring library validation, and setuid executables are
+not supported; Linux static executables and Go programs that issue filesystem
+syscalls directly are not suitable. On Linux, executing an already-open virtual
+file is refused if its current privilege metadata cannot be verified after
+unlink. A native executable descriptor can still be checked after unlink.
+A dynamically linked program can also
+issue raw syscalls or call libc internals the hook never sees. Such calls see
+the host namespace, including the kernel mount if one exists. The hook does
+not mount NFS, retry a failed hook operation through it, change signatures,
+or turn off platform protections. `hook-env` configures future child
+processes; it cannot retrofit an already-running shell. A hook-only workload
+should be tested against a mountless daemon rather than inferred from a
+successful run on a mounted path.
+
+`bench --compare` compares ordinary POSIX I/O. `bench --compare --suite full`
+also reports **Scatter scan (4 KiB, QD8)** in pages/s. It checks and warms a
+16 MiB index, then counts matching records across four permutations of its
+pages. Disk and kernel use eight concurrent `pread` workers; the hook submits
+eight independent reads at a time into a borrowed buffer. Both do the same
+record filtering. These are warm application rates: the kernel may serve
+reads from its page cache without contacting the daemon.
+
 ## NFS
 
 NFS is served by the `nfs` package: NFSv3 with its MOUNT protocol, and

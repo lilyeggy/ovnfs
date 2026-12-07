@@ -458,6 +458,20 @@ func (r *Registry) SlotOwner(slot uint16) (name string, life uint32, ok bool) {
 // the export uses to resolve a file id or handle. It also returns that
 // checkout's name and life, which stay current while the session is held.
 func (r *Registry) EnterSlot(slot uint16, s *Session) (name string, life uint32, err error) {
+	return r.EnterSlotExcluding("", slot, s)
+}
+
+// EnterSlotExcluding pins a slot after draining all write caches except owner's.
+func (r *Registry) EnterSlotExcluding(owner string, slot uint16, s *Session) (name string, life uint32, err error) {
+	resume, err := r.drainExcluding(owner)
+	if err != nil {
+		return "", 0, err
+	}
+	defer func() {
+		if err != nil && resume != nil {
+			resume()
+		}
+	}()
 	var h *checkoutRecord
 	r.mu.RLock()
 	if !r.closed && r.slotHeldLocked(slot) {
@@ -474,6 +488,7 @@ func (r *Registry) EnterSlot(slot uint16, s *Session) (name string, life uint32,
 		return "", 0, failure("not_found", "no checkout in slot %d", slot)
 	}
 	s.pin(h)
+	s.resume = resume
 	return name, life, nil
 }
 
@@ -670,19 +685,37 @@ func (r *Registry) Close() error {
 // The caller supplies a non-nil, zero or completed session and must call Done
 // after using its FS and Gen. Enter leaves the session unchanged on failure.
 func (r *Registry) Enter(name string, s *Session) error {
-	if barrier := r.writeBarrier.Load(); barrier != nil {
-		release, err := (*barrier)(context.Background())
-		if err != nil {
-			return err
-		}
-		if err = r.EnterWriter(name, s); err != nil {
-			release()
-			return err
-		}
-		s.resume = release
-		return nil
+	return r.EnterExcluding("", name, s)
+}
+
+// EnterExcluding pins a checkout after draining every write cache except owner's.
+func (r *Registry) EnterExcluding(owner, name string, s *Session) error {
+	release, err := r.drainExcluding(owner)
+	if err != nil {
+		return err
 	}
-	return r.EnterWriter(name, s)
+	if err = r.EnterWriter(name, s); err != nil {
+		if release != nil {
+			release()
+		}
+		return err
+	}
+	s.resume = release
+	return nil
+}
+
+// drainExcluding holds all foreign write caches through a frontend operation.
+func (r *Registry) drainExcluding(owner string) (func(), error) {
+	barriers := r.writeBarriers.Load()
+	if barriers == nil {
+		return nil, nil
+	}
+	release, err := acquireBarriers(context.Background(), nil, barriers, owner)
+	if err != nil && release != nil {
+		release()
+		return nil, err
+	}
+	return release, err
 }
 
 // EnterWriter is Enter for the frontend that owns the write barrier: it
@@ -707,6 +740,30 @@ func (r *Registry) EnterWriter(name string, s *Session) error {
 // Stats returns the recorder the registry was opened with (Config.Stats), for
 // the file servers to time their calls with; nil when it records nothing.
 func (r *Registry) Stats() *stats.Recorder { return r.config.Stats }
+
+// OnGeneration registers an invalidation before a freeze or rollback releases
+// readers into a new generation. fn runs under the registry and freeze locks
+// and must not enter the registry. Cancellation waits out existing calls.
+func (r *Registry) OnGeneration(fn func(slot uint16)) (cancel func()) {
+	r.mu.Lock()
+	if r.generationObservers == nil {
+		r.generationObservers = make(map[*func(uint16)]struct{})
+	}
+	r.generationObservers[&fn] = struct{}{}
+	r.mu.Unlock()
+	return func() {
+		r.mu.Lock()
+		delete(r.generationObservers, &fn)
+		r.mu.Unlock()
+	}
+}
+
+func (r *Registry) advanceGeneration(h *checkoutRecord) {
+	for fn := range r.generationObservers {
+		(*fn)(h.meta.Slot)
+	}
+	h.generation.Add(1)
+}
 
 // Gen returns a checkout generation without waiting for its freeze lock.
 func (r *Registry) Gen(name string) (uint64, bool) {

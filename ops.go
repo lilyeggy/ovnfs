@@ -13,6 +13,7 @@ import (
 	"github.com/stencil-hq/ovnfs/admin"
 	"github.com/stencil-hq/ovnfs/api"
 	"github.com/stencil-hq/ovnfs/checkout"
+	"github.com/stencil-hq/ovnfs/shmfs"
 	"github.com/stencil-hq/ovnfs/stats"
 )
 
@@ -22,6 +23,7 @@ const protocolVersion = 5
 // opsHandler binds admin operations to one checkout registry.
 type opsHandler struct {
 	reg     *checkout.Registry
+	shm     *shmfs.Server
 	shares  *shares
 	links   *links
 	stats   *stats.Recorder // nil when the record could not be opened
@@ -72,6 +74,11 @@ func (h *opsHandler) Call(ctx context.Context, op string, raw json.RawMessage) (
 	case "status":
 		return dispatch(ctx, raw, func(context.Context, struct{}) (api.Status, error) {
 			s := api.Status{Version: protocolVersion, BuildVersion: processBuild.Version, PID: os.Getpid(), Uptime: time.Since(h.started).Seconds(), Proto: h.welcome.Proto, Port: h.welcome.Port, Mount: h.welcome.Mount, State: h.welcome.State, Socket: socketPath(h.welcome.State)}
+			s.HookSocket = h.welcome.HookSocket
+			if h.shm != nil {
+				s.HookSessions = h.shm.Sessions()
+				s.HookOFDs = h.shm.ActiveOFDs()
+			}
 			h.reg.Counts(&s)
 			reportHeap(&s)
 			if w := vnodeWarning(h.reg.Largest()); w != "" {

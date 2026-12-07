@@ -11,6 +11,8 @@ import (
 	"github.com/stencil-hq/ovnfs/internal/hostfile"
 )
 
+const noFollowFlag = 0 // not an os.OpenFile flag on Windows
+
 // encodeSys serializes the native attribute record of host metadata for a
 // stored layer's manifest; nil when info carries none.
 func encodeSys(info os.FileInfo) ([]byte, error) {

@@ -24,6 +24,7 @@ type sourceFile struct {
 	mu       sync.Mutex
 	host     *os.File
 	captured overlay.Content
+	revoke   func() // revoke a granted read route before this handle switches to captured
 	off      int64
 }
 
@@ -33,11 +34,28 @@ func (f *sourceFile) intact() bool {
 	return err == nil && info.Size() == f.info.Size() && info.ModTime().Equal(f.info.ModTime())
 }
 
+// InspectReadDonor reports only the still-intact source inode with the original
+// expected size and mtime. A fenced file deliberately has no such method: its
+// additional visibility predicates cannot be represented in a read route.
+func (f *sourceFile) InspectReadDonor(visit func(*os.File, os.FileInfo) func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.host != nil && !f.b.index.lfs(f.node) && f.intact() {
+		if revoke := visit(f.host, f.info); revoke != nil {
+			f.revoke = revoke
+		}
+	}
+}
+
 // useCapture replaces the host file after it changed. The caller holds mu.
 func (f *sourceFile) useCapture() error {
 	c, err := f.b.capturedFile(f.path, f.node)
 	if err != nil {
 		return err
+	}
+	if f.revoke != nil {
+		f.revoke()
+		f.revoke = nil
 	}
 	f.host.Close()
 	f.host, f.captured = nil, c

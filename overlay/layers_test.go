@@ -333,6 +333,30 @@ func TestCopyUpSymlinkPreservesTarget(t *testing.T) {
 	assertGone(t, f, "link")
 }
 
+func TestNoFollowRejectsAbsoluteDonorLink(t *testing.T) {
+	if noFollowFlag == 0 {
+		t.Skip("no O_NOFOLLOW")
+	}
+	host := filepath.Join(t.TempDir(), "target")
+	must(t, os.WriteFile(host, []byte("unchanged"), 0o600))
+	f := setup(t, nil)
+	must(t, f.Symlink(host, "link"))
+	for _, flag := range []int{os.O_RDONLY, os.O_WRONLY | os.O_TRUNC} {
+		h, err := f.OpenFile("link", flag|noFollowFlag, 0)
+		if h != nil {
+			h.Close()
+		}
+		if !errors.Is(err, syscall.ELOOP) {
+			t.Fatalf("nofollow open(%#x) = %v", flag, err)
+		}
+	}
+	data, err := os.ReadFile(host)
+	must(t, err)
+	if string(data) != "unchanged" {
+		t.Fatalf("no-follow open truncated the donor: %q", data)
+	}
+}
+
 // TestOpenResolvesMergedSymlinks keeps Bottom.Open regular-only and writes in upper.
 func TestOpenResolvesMergedSymlinks(t *testing.T) {
 	bottom := tree(t, map[string]string{"target": "bottom"})

@@ -176,6 +176,7 @@ func (l *Layer) open(p, name string, flag int) (billy.File, error) {
 		return nil, err
 	}
 	h.id = handleID(e.Info)
+	h.frozen = e.Kind == KindFile && flag&writeFlags == 0
 	return h, nil
 }
 

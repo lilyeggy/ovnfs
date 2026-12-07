@@ -1,6 +1,8 @@
 # Build output
 /bin/
 /dist/
+/internal/hooklib/libovnfs_hook_*
+/hook/build/
 /ovnfs
 /ovnfs.exe
 *.exe

@@ -10,6 +10,9 @@ import (
 	"os"
 )
 
+// hookSupported leaves WinFsp and SMB as the native transports on Windows.
+func hookSupported() bool { return false }
+
 // serveNFS rejects a protocol unavailable on Windows.
 func serveNFS(net.Listener, *export.Export, *stats.Recorder, mountSettings) error {
 	return fmt.Errorf("NFS serving unsupported on Windows; use -proto smb")

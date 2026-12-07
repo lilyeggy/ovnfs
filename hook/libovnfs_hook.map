@@ -1,0 +1,34 @@
+/* Anonymous: do not impose a new symbol version on intercepted glibc calls. */
+{
+  global:
+    ovnfs_io_borrow; ovnfs_io_release; ovnfs_io_submit;
+    open; open64; openat; openat64; creat; creat64;
+    __open_2; __open64_2; __openat_2; __openat64_2;
+    __read_chk; __pread_chk; __pread64_chk; __readlink_chk; __readlinkat_chk;
+    __getcwd_chk; __getwd_chk; __realpath_chk;
+    close; closefrom; close_range; dup; dup2; dup3; pipe2; fcntl; fcntl64; ioctl; flock;
+    read; readv; pread; pread64; preadv; preadv64; write; writev; pwrite; pwrite64; pwritev; pwritev64;
+    lseek; lseek64; truncate; truncate64; ftruncate; ftruncate64; fsync; fdatasync;
+    stat; stat64; lstat; lstat64; fstat; fstat64; fstatat; fstatat64; statx;
+    __xstat; __xstat64; __lxstat; __lxstat64; __fxstat; __fxstat64; __fxstatat; __fxstatat64;
+    statfs; statfs64; fstatfs; fstatfs64; statvfs; statvfs64; fstatvfs; fstatvfs64;
+    access; faccessat; faccessat2; chmod; fchmod; fchmodat; chown; lchown; fchown; fchownat;
+    utimes; lutimes; futimes; utimensat; futimens; pathconf; fpathconf;
+    mkdir; mkdirat; unlink; unlinkat; rmdir; remove; rename; renameat; renameat2;
+    link; linkat; symlink; symlinkat; readlink; readlinkat; realpath; chdir; fchdir; getcwd; getwd;
+    mkstemp; mkstemp64; mkostemp; mkostemp64; mkstemps; mkstemps64; mkostemps; mkostemps64; mkdtemp;
+    getxattr; lgetxattr; fgetxattr; setxattr; lsetxattr; fsetxattr;
+    listxattr; llistxattr; flistxattr; removexattr; lremovexattr; fremovexattr;
+    copy_file_range; sendfile; sendfile64; mmap; mmap64; munmap; msync; madvise;
+    fopen; fopen64; fdopen; freopen; freopen64; fileno; fileno_unlocked; fclose;
+    opendir; fdopendir; closedir; dirfd; readdir; readdir64; readdir_r; readdir64_r;
+    rewinddir; seekdir; telldir; scandir; scandir64; scandirat; scandirat64; getdents64;
+    fts_open; fts64_open; fts_read; fts64_read; fts_children; fts64_children;
+    fts_set; fts64_set; fts_close; fts64_close; ftw; ftw64; nftw; nftw64; glob; glob64; globfree; globfree64;
+    fork; vfork; execv; execve; execveat; execvp; execvpe; fexecve; execl; execle; execlp; _exit; _Exit;
+    posix_spawn; posix_spawnp; posix_spawn_file_actions_init; posix_spawn_file_actions_destroy;
+    posix_spawn_file_actions_addopen; posix_spawn_file_actions_addclose; posix_spawn_file_actions_adddup2;
+    posix_spawn_file_actions_addchdir_np; posix_spawn_file_actions_addfchdir_np;
+    posix_spawn_file_actions_addclosefrom_np; posix_spawn_file_actions_addtcsetpgrp_np;
+  local: *;
+};

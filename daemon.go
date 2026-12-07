@@ -15,6 +15,7 @@ import (
 
 	"github.com/stencil-hq/ovnfs/admin"
 	"github.com/stencil-hq/ovnfs/api"
+	"github.com/stencil-hq/ovnfs/internal/hooklib"
 )
 
 // daemonWait bounds how long stop waits for the socket to change state.
@@ -39,6 +40,55 @@ func socketPath(state string) string { return filepath.Join(state, "admin.sock")
 
 // nfsSocket is where a macOS daemon serves NFS to its mount (see mountLocal).
 func nfsSocket(state string) string { return filepath.Join(state, "nfs.sock") }
+
+// hookSocket is the hook transport's Unix control socket.
+func hookSocket(state string) string { return filepath.Join(state, "hook.sock") }
+
+// hookEmptyDir anchors children whose working directory exists only in the export.
+func hookEmptyDir(state string) string { return filepath.Join(state, "empty") }
+
+// prepareHookEmptyDir refuses to use a symlink or a populated directory as a
+// kernel cwd: neither can be a safe stand-in for a virtual directory.
+func prepareHookEmptyDir(state string) error {
+	path := hookEmptyDir(state)
+	if err := os.Mkdir(path, 0555); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	return prepareEmptyAnchor(path, 0555)
+}
+
+// prepareEmptyAnchor checks the directory opened for a virtual prefix or cwd.
+// A nonzero mode fixes permissions on that descriptor, never a later occupant.
+func prepareEmptyAnchor(path string, mode os.FileMode) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%s is not a directory", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(info, opened) {
+		return fmt.Errorf("%s changed while opening", path)
+	}
+	if _, err = f.Readdirnames(1); err == nil {
+		return fmt.Errorf("%s is not empty", path)
+	} else if !errors.Is(err, io.EOF) {
+		return err
+	}
+	if mode != 0 && mode != opened.Mode().Perm() {
+		return f.Chmod(mode)
+	}
+	return nil
+}
 
 // logPath is where a background daemon's output is appended.
 func logPath(state string) string { return filepath.Join(state, "serve.log") }
@@ -167,6 +217,7 @@ func spawnDaemon(ctx context.Context, state, mount string, overrides []string) (
 	args = append(args, "serve", "-state", state, "-mount", mount)
 	args = append(args, overrides...)
 	cmd := detachedCommand(exe, state, args...)
+	cmd.Env = withoutHook(cmd.Env)
 	cmd.Stdout, cmd.Stderr = log, log
 	if err := cmd.Start(); err != nil {
 		return nil, 0, fmt.Errorf("starting ovnfs serve: %w", err)
@@ -477,6 +528,9 @@ func statusRows(st api.Status, clientVersion string) [][2]string {
 	if st.Proto == "nfs" && st.Port == 0 {
 		transport = st.Proto + ":" + nfsSocket(st.State)
 	}
+	if st.Proto == "hook" {
+		transport = "hook:" + st.HookSocket
+	}
 	daemonVersion := st.BuildVersion
 	if daemonVersion == "" {
 		daemonVersion = "unknown"
@@ -495,6 +549,13 @@ func statusRows(st api.Status, clientVersion string) [][2]string {
 		{"bases", commas(int64(st.Bases))},
 		{"layers", commas(int64(st.Layers))},
 		{"memory", usage(st.Memory, "off: writes go to disk")},
+	}
+	if st.HookSocket != "" {
+		lib, err := hooklib.Resolve(st.State, "")
+		if err != nil {
+			lib = err.Error()
+		}
+		rows = append(rows, [2]string{"hook socket", fmt.Sprintf("%s (%s)", st.HookSocket, plural(st.HookSessions, "session", "sessions"))}, [2]string{"hook lib", lib})
 	}
 	if st.MemoryParked != 0 {
 		rows = append(rows, [2]string{"memory error", fmt.Sprintf("%d parked: %s", st.MemoryParked, st.MemoryError)})

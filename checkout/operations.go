@@ -1278,7 +1278,7 @@ func infraOnly(fsys *overlay.FS, dir, rel string, in infra) (empty, gitfiles boo
 	for _, entry := range entries {
 		p := path.Join(rel, entry.Name())
 		switch {
-		case p == ".git" || p == ".wh..wh.work" || (p == jj.Dir && in.workspace):
+		case p == ".git" || p == ".wh..wh.work" || p == overlay.MappedPinsDir || (p == jj.Dir && in.workspace):
 		case in.gitdir != "" && entry.Name() == ".git" && entry.Type().IsRegular():
 			content, err := os.ReadFile(filepath.Join(dir, entry.Name()))
 			if err != nil {
@@ -1383,6 +1383,17 @@ func (r *Registry) freezeLocked(ctx context.Context, h *checkoutRecord, label st
 			}
 		}
 	}
+	var mapped []string
+	if layerID != "" {
+		workspace := ""
+		if h.meta.JJ != "" {
+			workspace = jj.Dir
+		}
+		mapped, err = h.fs.StageMappedFiles(workspace)
+		if err != nil {
+			return nil, err
+		}
+	}
 	r.nextSnapshot++
 	id := snapshotID(r.nextSnapshot)
 	parent := h.meta.Head
@@ -1398,8 +1409,9 @@ func (r *Registry) freezeLocked(ctx context.Context, h *checkoutRecord, label st
 	r.snapshots[id] = s
 	r.lineage[id] = s
 	if layerID != "" {
-		r.intents[h.meta.Name] = diskIntent{Op: "freezing", Checkout: h.meta.Name, Dir: h.meta.Dir, Layer: layerID, Snapshot: id}
+		r.intents[h.meta.Name] = diskIntent{Op: "freezing", Checkout: h.meta.Name, Dir: h.meta.Dir, Layer: layerID, Snapshot: id, Mapped: mapped}
 		if err = r.persistIntentLocked(); err != nil {
+			h.fs.DiscardMappedFiles(mapped)
 			delete(r.snapshots, id)
 			delete(r.lineage, id)
 			delete(r.intents, h.meta.Name)
@@ -1418,10 +1430,27 @@ func (r *Registry) freezeLocked(ctx context.Context, h *checkoutRecord, label st
 		}
 		if refsChanged || closed {
 			// Open files reopen on their next call, in the restored upper.
-			h.generation.Add(1)
+			r.advanceGeneration(h)
 		}
 		if renamed {
 			h.meta.Copied = oldCopied
+			layerDir := filepath.Join(r.config.State, "layers", layerID)
+			if len(mapped) != 0 {
+				// Recovery must not roll forward after we start overwriting
+				// snapshot copies with the live inodes.
+				marker := mappedRollbackMarker(layerDir)
+				if e := os.MkdirAll(filepath.Dir(marker), 0o700); e != nil {
+					return nil, errors.Join(cause, e)
+				}
+				if e := os.WriteFile(marker, nil, 0o600); e != nil {
+					return nil, errors.Join(cause, e)
+				}
+			}
+			if e := overlay.RestoreMappedFiles(layerDir, h.upper, mapped); e != nil {
+				// Keep both trees and the on-disk intent for recovery. Never
+				// delete an upper that may still hold the only live mapped inode.
+				return nil, errors.Join(cause, e)
+			}
 			if h.meta.JJ != "" {
 				rollbackErr = errors.Join(rollbackErr, moveWorkspace(h.upper, filepath.Join(r.config.State, "layers", layerID)))
 			}
@@ -1431,6 +1460,8 @@ func (r *Registry) freezeLocked(ctx context.Context, h *checkoutRecord, label st
 			if e := os.Rename(filepath.Join(r.config.State, "layers", layerID), h.upper); e != nil {
 				rollbackErr = errors.Join(rollbackErr, e)
 			}
+		} else if len(mapped) != 0 {
+			oldFS.DiscardMappedFiles(mapped)
 		}
 		delete(r.layers, layerID)
 		delete(r.snapshots, id)
@@ -1459,6 +1490,12 @@ func (r *Registry) freezeLocked(ctx context.Context, h *checkoutRecord, label st
 			return rollback(err)
 		}
 		renamed = true
+		if err = overlay.InstallMappedFiles(layerDir, h.upper, mapped); err != nil {
+			return rollback(err)
+		}
+		if err = oldFS.RestatMappedLayer(layerDir, mapped); err != nil {
+			return rollback(err)
+		}
 		if err = os.RemoveAll(filepath.Join(layerDir, ".wh..wh.work")); err != nil {
 			return rollback(err)
 		}
@@ -1501,7 +1538,7 @@ func (r *Registry) freezeLocked(ctx context.Context, h *checkoutRecord, label st
 	r.retainLocked(s.base, s.stack)
 	refsChanged = true
 	h.meta.Head = copyString(&id)
-	h.generation.Add(1)
+	r.advanceGeneration(h)
 	delete(r.intents, h.meta.Name)
 	if commit {
 		if err = r.persistLocked(); err != nil {

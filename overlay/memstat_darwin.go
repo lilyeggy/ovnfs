@@ -20,6 +20,39 @@ func memStat(i memInfo) any {
 	return s
 }
 
+// SetNativeAttrs sets Darwin creation time and BSD file flags on the selected
+// upper inode without letting a host syscall follow a checkout symlink.
+func (f *FS) SetNativeAttrs(name string, follow bool, created *time.Time, flags *uint32) error {
+	f.await(name)
+	p := Clean(name)
+	f.lockSync(p)
+	defer f.mu.Unlock()
+	if err := f.mutable("setattrlist", p); err != nil {
+		return err
+	}
+	p, _, _, err := f.resolveBacking(p, follow)
+	if err != nil {
+		return err
+	}
+	var data [20]byte
+	n := 0
+	attrs := unix.Attrlist{Bitmapcount: unix.ATTR_BIT_MAP_COUNT}
+	if created != nil {
+		attrs.Commonattr |= unix.ATTR_CMN_CRTIME
+		binary.NativeEndian.PutUint64(data[:8], uint64(created.Unix()))
+		binary.NativeEndian.PutUint64(data[8:16], uint64(created.Nanosecond()))
+		n += 16
+	}
+	if flags != nil {
+		attrs.Commonattr |= unix.ATTR_CMN_FLAGS
+		binary.NativeEndian.PutUint32(data[n:], *flags)
+		n += 4
+	}
+	return f.changeLocked(p, "setattrlist", false, func(host string) error {
+		return unix.Setattrlist(host, &attrs, data[:n], unix.FSOPT_NOFOLLOW)
+	}, nil)
+}
+
 // setCreationTime keeps a memory file's birth time when it moves to disk.
 func setCreationTime(p string, t time.Time) error {
 	var data [16]byte

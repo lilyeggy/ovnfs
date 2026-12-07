@@ -15,21 +15,24 @@ import (
 	"github.com/go-git/go-billy/v5"
 	"github.com/go-git/go-billy/v5/helper/chroot"
 	"github.com/stencil-hq/ovnfs/checkout"
+	"github.com/stencil-hq/ovnfs/internal/ident"
 	"github.com/stencil-hq/ovnfs/overlay"
 )
 
 // Router dispatches export-relative paths to the registry's current checkout view.
 type Router struct {
 	*routerState
-	writeSource atomic.Bool // a serving write-behind owner drains its own operations
+	barrierOwner string           // only this frontend's own cache is exempt from admission
+	writeRecalls *recallObservers // recall other protocols after SHM descriptor writes
 }
 
 // routerState shares checkout incarnations and the path cache across protocol views.
 type routerState struct {
-	reg    *checkout.Registry
-	lifeMu sync.Mutex
-	lives  map[string]*routerLife
-	paths  pathCache // see locate
+	reg       *checkout.Registry
+	lifeMu    sync.Mutex
+	lives     map[string]*routerLife
+	paths     pathCache // see locate
+	mutations observers[func(uint16, string, Mutation)]
 }
 
 // routerLife identifies one checkout incarnation for retained protocol handles.
@@ -83,12 +86,7 @@ func splitRouterPath(name string) (string, string) {
 
 // enter translates registry lookup errors to filesystem errors.
 func (r *Router) enter(co, op, name string, s *checkout.Session) error {
-	var err error
-	if r.writeSource.Load() {
-		err = r.reg.EnterWriter(co, s)
-	} else {
-		err = r.reg.Enter(co, s)
-	}
+	err := r.reg.EnterExcluding(r.barrierOwner, co, s)
 	if err != nil {
 		var e *checkout.Error
 		if errors.As(err, &e) && e.Code == "not_found" {
@@ -105,8 +103,9 @@ func routerDenied(op, name string) error {
 
 // mutate runs a path mutation while holding the checkout's shared freeze lock,
 // touching the checkout when it succeeds.
-func (r *Router) mutate(op, name string, fn func(*overlay.FS, string) error) error {
-	co, p := splitRouterPath(name)
+func (r *Router) mutate(op, name string, fn func(*overlay.FS, string) error, also ...string) error {
+	canonical := overlay.Clean(name)
+	co, p, _ := strings.Cut(canonical, "/")
 	if co == "" || p == "" {
 		return routerDenied(op, name)
 	}
@@ -119,7 +118,52 @@ func (r *Router) mutate(op, name string, fn func(*overlay.FS, string) error) err
 		return err
 	}
 	s.Touch()
+	if r.mutations.list.Load() != nil || r.writeRecalls.active() {
+		kind := MutateData
+		switch op {
+		case "mkdir", "create", "mknod", "symlink", "link", "remove":
+			kind = MutateEntry
+		case "rename":
+			kind = MutateEntry
+			// The entry is at its new name now; only a directory carries paths below it.
+			if _, to := splitRouterPath(also[0]); to != "" {
+				if info, err := s.FS.Lstat(to); err == nil && info.IsDir() {
+					kind = MutateTree
+				}
+			}
+		}
+		r.pathChanged(&s, canonical, kind)
+		for _, other := range also {
+			r.pathChanged(&s, overlay.Clean(other), kind)
+		}
+	}
 	return nil
+}
+
+// pathChanged publishes a change and recalls the containing directory's cached
+// listing after namespace changes through SHM. Use the existing pin: a second
+// entry could deadlock against a freeze waiting for this one to finish.
+func (r *Router) pathChanged(s *checkout.Session, canonical string, kind Mutation) {
+	slot, _ := s.Slot()
+	r.notifyMutate(slot, canonical, kind)
+	if kind != MutateData && r.writeRecalls.active() {
+		dir := path.Dir(canonical)
+		_, rel := splitRouterPath(dir)
+		if info, err := s.FS.Lstat(rel); err == nil {
+			if id, ok := ident.Of(info); ok {
+				fid := fileID(slot, id)
+				r.writeRecalls.notify(Recall{First: fid, Last: fid, Path: dir})
+			}
+		}
+	}
+}
+
+func (r *Router) notifyMutate(slot uint16, canonical string, kind Mutation) {
+	if entries := r.mutations.list.Load(); entries != nil {
+		for _, fn := range *entries {
+			(*fn)(slot, canonical, kind)
+		}
+	}
 }
 
 // Create creates or truncates a file within an existing checkout.
@@ -150,6 +194,7 @@ func (r *Router) OpenFile(name string, flag int, perm os.FileMode) (billy.File, 
 		return nil, err
 	}
 	defer s.Done()
+	names := s.FS.Names()
 	f, err := s.FS.OpenFile(p, flag, perm)
 	if err != nil {
 		return nil, err
@@ -157,7 +202,14 @@ func (r *Router) OpenFile(name string, flag int, perm os.FileMode) (billy.File, 
 	if flag&(os.O_CREATE|os.O_TRUNC) != 0 {
 		s.Touch()
 	}
-	return &routerFile{router: r, co: co, path: p, name: canonical, flags: flag, perm: perm, gen: s.Gen, file: f, life: r.life(co), identity: identityOf(f)}, nil
+	if flag&routerWriteFlags != 0 {
+		kind := MutateData
+		if flag&os.O_CREATE != 0 {
+			kind = MutateEntry
+		}
+		r.pathChanged(&s, canonical, kind)
+	}
+	return &routerFile{router: r, co: co, path: p, name: canonical, flags: flag, perm: perm, gen: s.Gen, names: names, file: f, life: r.life(co), identity: identityOf(f)}, nil
 }
 
 // Stat returns current attributes, following the final symlink within its checkout.
@@ -241,12 +293,24 @@ func (r *Router) TempFile(dir, prefix string) (billy.File, error) {
 	}
 	s.Touch()
 	p = overlay.Clean(f.Name())
-	return &routerFile{router: r, co: co, path: p, name: path.Join(co, p), flags: os.O_RDWR, perm: 0o600, gen: s.Gen, file: f, life: r.life(co), identity: identityOf(f)}, nil
+	canonical := path.Join(co, p)
+	r.pathChanged(&s, canonical, MutateEntry)
+	return &routerFile{router: r, co: co, path: p, name: canonical, flags: os.O_RDWR, perm: 0o600, gen: s.Gen, names: s.FS.Names(), file: f, life: r.life(co), identity: identityOf(f)}, nil
+}
+
+// Mkdir atomically creates one directory below an existing parent.
+func (r *Router) Mkdir(name string, perm os.FileMode) error {
+	return r.mutate("mkdir", name, func(f *overlay.FS, p string) error { return f.Mkdir(p, perm) })
 }
 
 // MkdirAll creates directories below a checkout's root.
 func (r *Router) MkdirAll(name string, perm os.FileMode) error {
-	return r.mutate("mkdir", name, func(f *overlay.FS, p string) error { return f.MkdirAll(p, perm) })
+	// Any directory above name may be new too.
+	var above []string
+	for dir := path.Dir(overlay.Clean(name)); strings.Contains(dir, "/"); dir = path.Dir(dir) {
+		above = append(above, dir)
+	}
+	return r.mutate("mkdir", name, func(f *overlay.FS, p string) error { return f.MkdirAll(p, perm) }, above...)
 }
 
 // Mknod creates a socket or FIFO below a checkout root.
@@ -261,6 +325,15 @@ func (r *Router) Remove(name string) error {
 
 // Rename moves a name within one checkout and rejects cross-checkout moves.
 func (r *Router) Rename(oldname, newname string) error {
+	return r.rename(oldname, newname, false)
+}
+
+// RenameNoReplace moves an entry without overwriting an existing destination.
+func (r *Router) RenameNoReplace(oldname, newname string) error {
+	return r.rename(oldname, newname, true)
+}
+
+func (r *Router) rename(oldname, newname string, noReplace bool) error {
 	oldco, oldp := splitRouterPath(oldname)
 	newco, newp := splitRouterPath(newname)
 	if oldp == "" || newp == "" {
@@ -276,7 +349,12 @@ func (r *Router) Rename(oldname, newname string) error {
 		}
 		return &os.LinkError{Op: "rename", Old: oldname, New: newname, Err: syscall.EXDEV}
 	}
-	return r.mutate("rename", oldname, func(f *overlay.FS, p string) error { return f.Rename(p, newp) })
+	return r.mutate("rename", oldname, func(f *overlay.FS, p string) error {
+		if noReplace {
+			return f.RenameNoReplace(p, newp)
+		}
+		return f.Rename(p, newp)
+	}, newname)
 }
 
 // Link creates a hard link within one checkout and rejects cross-checkout links.
@@ -296,7 +374,7 @@ func (r *Router) Link(oldname, newname string) error {
 		}
 		return &os.LinkError{Op: "link", Old: oldname, New: newname, Err: syscall.EXDEV}
 	}
-	return r.mutate("link", oldname, func(f *overlay.FS, p string) error { return f.Link(p, newp) })
+	return r.mutate("link", oldname, func(f *overlay.FS, p string) error { return f.Link(p, newp) }, newname)
 }
 
 // Symlink creates a symlink below a checkout root without rewriting its target.

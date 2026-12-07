@@ -5,7 +5,6 @@ import (
 	"os"
 	"path"
 	"sync"
-	"sync/atomic"
 	"syscall"
 
 	"github.com/go-git/go-billy/v5"
@@ -19,8 +18,8 @@ import (
 type nodeFS struct {
 	billy.Filesystem
 	billy.Change
-	rt       *Router                      // resolves file ids
-	onRecall atomic.Pointer[func(Recall)] // see Export.OnRecall; nil in protocol views
+	rt      *Router          // resolves file ids
+	recalls *recallObservers // nil in views that manage recalls themselves
 }
 
 // ReadDir hides [overlay.AppleDouble] sidecars (fs::copy and cp copy their
@@ -32,6 +31,10 @@ func (n *nodeFS) ReadDir(name string) ([]os.FileInfo, error) {
 	if err != nil {
 		return nil, err
 	}
+	return n.visibleEntries(name, infos), nil
+}
+
+func (n *nodeFS) visibleEntries(name string, infos []os.FileInfo) []os.FileInfo {
 	out := infos[:0]
 	for _, info := range infos {
 		if overlay.AppleDouble(info.Name()) {
@@ -43,7 +46,7 @@ func (n *nodeFS) ReadDir(name string) ([]os.FileInfo, error) {
 		}
 		out = append(out, info)
 	}
-	return out, nil
+	return out
 }
 
 // Lstat describes name without following it; see [link] for symlinks.

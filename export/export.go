@@ -15,7 +15,7 @@ type Export struct {
 // New exports rt's checkouts; upperVolume is where overlay writes land,
 // whose capacity Statfs reports.
 func New(rt *Router, upperVolume string) *Export {
-	return &Export{fs: &nodeFS{Filesystem: rt, Change: rt, rt: rt}, volume: upperVolume, rt: rt, handles: new(handleGens)}
+	return &Export{fs: &nodeFS{Filesystem: rt, Change: rt, rt: rt, recalls: new(recallObservers)}, volume: upperVolume, rt: rt, handles: new(handleGens)}
 }
 
 // Retire recalls clients' cached copies of checkout name, which held export
@@ -24,10 +24,8 @@ func New(rt *Router, upperVolume string) *Export {
 // registry calls it (checkout.Config.Retire) under its lock, so it must not
 // call back into the registry.
 func (e *Export) Retire(name string, slot uint16) {
-	if fn := e.fs.onRecall.Load(); fn != nil {
-		first, last := slotIDs(slot)
-		(*fn)(Recall{First: first, Last: last, Path: name, Retired: true})
-	}
+	first, last := slotIDs(slot)
+	e.fs.recalls.notify(Recall{First: first, Last: last, Path: name, Retired: true})
 	e.rt.retire(name)
 	e.watchers.notify(name)
 }

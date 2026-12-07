@@ -111,6 +111,8 @@ type verbs struct {
 	Ls          lsCmd                     `cmd:"" group:"checkouts" help:"list checkouts (of DIR: . or a path with /), or one checkout's snapshots"`
 	New         newCmd                    `cmd:"" group:"checkouts" help:"open a checkout on a folder (default .) as it is now, on a git revision, or on a snapshot; prints its path"`
 	Run         runCmd                    `cmd:"" group:"checkouts" help:"run a command in a disposable checkout"`
+	Hook        hookCmd                   `cmd:"" group:"checkouts" help:"run a command on the live export through the user-mode SHM hook"`
+	HookEnv     hookEnvCmd                `cmd:"" group:"checkouts" help:"print shell settings for the user-mode SHM hook"`
 	Fork        forkCmd                   `cmd:"" group:"checkouts" help:"snapshot a checkout and open a second checkout on it"`
 	Snap        snapCmd                   `cmd:"" group:"checkouts" help:"freeze a checkout's changes into a snapshot"`
 	Diff        diffCmd                   `cmd:"" group:"checkouts" help:"list source changes since a snapshot (default: the base), count their lines or print the patch"`

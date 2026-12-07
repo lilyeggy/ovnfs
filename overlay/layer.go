@@ -141,6 +141,11 @@ func indexLayer(dir string, live bool) (*Layer, error) {
 	if err != nil {
 		return nil, err
 	}
+	if live {
+		if err := ids.loadMappedPins(dir, false); err != nil {
+			return nil, err
+		}
+	}
 	l, err := walkLayer(dir, live, true, "", ids)
 	if err == nil && !live {
 		l.synthetic, err = readAttr(l.dir, nextAttr)
@@ -192,6 +197,11 @@ func walkLayer(dir string, live, recursive bool, listing string, ids *idStore) (
 		}
 		n := info.Name()
 		switch {
+		case p == MappedPinsDir:
+			if !live || !info.IsDir() {
+				return fmt.Errorf("overlay: unexpected mapped inode directory: %s", real)
+			}
+			return filepath.SkipDir
 		case n == workName:
 			if !live || parent(p) != "" {
 				return fmt.Errorf("overlay: staging directory remains in layer: %s", real)

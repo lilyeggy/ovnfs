@@ -324,7 +324,7 @@ func (f *FS) Freeze(dir string) (*Layer, error) {
 }
 
 // Empty reports whether the upper has no data or markers outside its work
-// dir and its identity table.
+// dir and private metadata.
 func (f *FS) Empty() (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -343,7 +343,7 @@ func (f *FS) Empty() (bool, error) {
 		return false, err
 	}
 	for _, item := range items {
-		if item.Name() != workName && item.Name() != tableName {
+		if item.Name() != workName && item.Name() != tableName && item.Name() != MappedPinsDir {
 			return false, nil
 		}
 	}
@@ -754,7 +754,7 @@ retry:
 		return nil, &fs.PathError{Op: "open", Path: name, Err: syscall.EEXIST}
 	}
 	for links := 0; err == nil && info.Mode()&os.ModeSymlink != 0; links++ {
-		if links == 40 {
+		if flag&noFollowFlag != 0 || links == 40 {
 			return nil, &fs.PathError{Op: "open", Path: name, Err: syscall.ELOOP}
 		}
 		var target string
@@ -895,7 +895,7 @@ retry:
 					return nil, err
 				}
 			} else if s.layer == nil && info.Mode().IsRegular() {
-				changed, err := f.copyUpBottomForOpen(p, s.path, info)
+				changed, err := f.copyUpBottomForOpen(p, s.path, info, true)
 				if err != nil {
 					return nil, err
 				}
@@ -1021,6 +1021,15 @@ func (f *FS) TempFile(dir, prefix string) (billy.File, error) {
 
 // MkdirAll creates missing directories, making recreated lower names opaque.
 func (f *FS) MkdirAll(name string, perm os.FileMode) error {
+	return f.mkdir(name, perm, true)
+}
+
+// Mkdir atomically creates a single directory under an existing parent.
+func (f *FS) Mkdir(name string, perm os.FileMode) error {
+	return f.mkdir(name, perm, false)
+}
+
+func (f *FS) mkdir(name string, perm os.FileMode, parents bool) error {
 	f.await(name)
 	p := Clean(name)
 	f.lockSync(p)
@@ -1040,12 +1049,18 @@ retry:
 		q := p[:i]
 		_, info, err := f.lookup(q)
 		if err == nil {
+			if !parents && q == p {
+				return &fs.PathError{Op: "mkdir", Path: q, Err: syscall.EEXIST}
+			}
 			if !info.IsDir() {
 				return &fs.PathError{Op: "mkdir", Path: q, Err: syscall.ENOTDIR}
 			}
 			continue
 		}
 		if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		if !parents && q != p {
 			return err
 		}
 		if err := f.claimName("mkdir", q, ""); err != nil {
@@ -1403,7 +1418,12 @@ retry:
 // whited out, and the cost is the upper's part of the tree. It fails with
 // EIO, never ENOENT, when the upper on disk lacks what the index shows of
 // from or of to's directory.
-func (f *FS) Rename(from, to string) (err error) {
+func (f *FS) Rename(from, to string) error { return f.rename(from, to, false) }
+
+// RenameNoReplace moves from to to only if no entry already occupies to.
+func (f *FS) RenameNoReplace(from, to string) error { return f.rename(from, to, true) }
+
+func (f *FS) rename(from, to string, noReplace bool) (err error) {
 	defer f.names.Add(1) // after the move, see [FS.Names]
 	f.await(from)
 	f.await(to)
@@ -1436,12 +1456,18 @@ retry:
 		return err
 	}
 	if src == dst {
+		if noReplace {
+			return &os.LinkError{Op: "rename", Old: from, New: to, Err: syscall.EEXIST}
+		}
 		return nil
 	}
 	if strings.HasPrefix(dst, src+"/") {
 		return &os.LinkError{Op: "rename", Old: from, New: to, Err: syscall.EINVAL}
 	}
 	ds, dinfo, derr := f.lookup(dst)
+	if derr == nil && noReplace {
+		return &os.LinkError{Op: "rename", Old: from, New: to, Err: syscall.EEXIST}
+	}
 	if derr != nil && !errors.Is(derr, fs.ErrNotExist) {
 		return derr
 	}
@@ -1698,6 +1724,10 @@ func (f *FS) change(name, op string, retime bool, host func(string) error, mem f
 	if err != nil {
 		return err
 	}
+	return f.changeLocked(p, op, retime, host, mem)
+}
+
+func (f *FS) changeLocked(p, op string, retime bool, host func(string) error, mem func(*memFile)) error {
 retry:
 	if err := f.idleOps(p); err != nil {
 		return err
@@ -2013,11 +2043,11 @@ func (f *FS) ensureDir(p string) error {
 // copyUpBottomForOpen stages immutable bottom file q, shown at p, without
 // holding mu. On reacquiring mu it either publishes that same file or tells
 // OpenFile to resolve the name again if another operation changed its source.
-func (f *FS) copyUpBottomForOpen(p, q string, info os.FileInfo) (bool, error) {
+func (f *FS) copyUpBottomForOpen(p, q string, info os.FileInfo, allowMemory bool) (bool, error) {
 	bottom, epoch, ids := f.bottom, f.bottomEpoch, f.ids
 	id, _ := ident.Of(info)
 	linked := hardLinks(info) > 1
-	inMemory := f.mem != nil && info.Size() <= f.mem.fileMax
+	inMemory := allowMemory && f.mem != nil && info.Size() <= f.mem.fileMax
 	for {
 		var tmp string
 		if !inMemory {
@@ -2108,6 +2138,12 @@ func (f *FS) copyUp(p string) error {
 	if ok, err := f.copyUpMem(s, p, info); ok || err != nil {
 		return err
 	}
+	return f.copyUpDisk(p, s, info)
+}
+
+// copyUpDisk always stages a host file, with its merged parent already copied up.
+func (f *FS) copyUpDisk(p string, s source, info os.FileInfo) error {
+	var err error
 	f.tmpSeq++
 	tmp := filepath.Join(f.work, strconv.FormatUint(f.tmpSeq, 36))
 	defer f.ids.discard(tmp)
@@ -2190,6 +2226,7 @@ type file struct {
 	tracked     bool
 	writable    bool
 	fs          *FS
+	frozen      bool // proven raw immutable snapshot/layer, never a live upper or store object
 	ownerClosed bool
 	closeErr    error
 	cold        string // upper path of a read opened without the index, see [FS.openUpperCold]
@@ -2282,6 +2319,11 @@ func (f *file) Stat() (os.FileInfo, error) {
 	info, err := f.File.Stat()
 	if err != nil || f.id == 0 {
 		return info, err
+	}
+	if f.fs != nil && f.fs.ids != nil && f.fs.ids.pins.Load() != nil {
+		if key, ok := nativeKey(info); ok {
+			info = f.fs.ids.visibleLinks(info, key)
+		}
 	}
 	// The namespace index can already show a queued link/unlink; its mode
 	// also carries permissions the native Windows descriptor cannot report.

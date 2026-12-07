@@ -25,7 +25,8 @@ type Setting struct {
 
 // Doc is one manifest file as `ovnfs config` reads and edits it, by dotted key:
 // rules, cache.ROOT.rebuild, cache.ROOT.key, env.image, env.setup and the
-// daemon settings (see [UserOnly]). Edits change the parsed YAML in place, so
+// user-only settings, including hook and hook_server (see [UserOnly]).
+// Edits change the parsed YAML in place, so
 // comments survive [Doc.Save]; blank lines and indentation are normalised.
 type Doc struct {
 	Path string     // the file on disk
